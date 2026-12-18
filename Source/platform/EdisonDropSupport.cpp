@@ -73,8 +73,8 @@ public:
         : hwnd(targetHwnd),
           component(targetComp),
           callbacks(std::move(cb)) {
-        cfFileContents = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_FILECONTENTS));
-        cfFileDescW    = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW));
+        cfFileContents = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"FileContents"));
+        cfFileDescW    = static_cast<CLIPFORMAT>(RegisterClipboardFormatW(L"FileGroupDescriptorW"));
     }
 
     void invalidate() noexcept {
