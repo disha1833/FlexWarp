@@ -1,0 +1,72 @@
+name: Build Windows VST3 Installer
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 VST3 + Setup.exe
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout FlexWarp
+        uses: actions/checkout@v4
+
+      - name: Fetch JUCE 8 & Signalsmith Stretch
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path third_party | Out-Null
+          git clone --depth 1 --branch 8.0.6 https://github.com/juce-framework/JUCE.git third_party/JUCE
+          git clone --depth 1 https://github.com/Signalsmith-Audio/signalsmith-stretch.git third_party/signalsmith-stretch
+          git clone --depth 1 https://github.com/Signalsmith-Audio/linear.git third_party/signalsmith-linear
+
+      - name: Configure CMake (MSVC x64)
+        run: cmake -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build VST3, Standalone & DSP Tests (Release)
+        run: cmake --build build --config Release --parallel
+
+      - name: Run DSP Verification Tests
+        run: ctest --test-dir build -C Release --output-on-failure -V
+
+      - name: Build Windows Installer (Inno Setup)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y }
+          & $iscc installer\FlexWarp.iss
+
+      - name: Create Portable VST3 Zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path build\FlexWarp_artefacts\Release\VST3\FlexWarp.vst3 -DestinationPath dist\FlexWarp-1.0.0-Windows-VST3.zip -Force
+
+      - name: Upload Windows Installer Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FlexWarp-Windows-Installer
+          path: |
+            dist/FlexWarp-1.0.0-Windows-Setup.exe
+            dist/FlexWarp-1.0.0-Windows-VST3.zip
+
+      - name: Publish Latest Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0-latest
+          name: FlexWarp v1.0.0 (Windows VST3 Installer)
+          body: |
+            ### Quick Install (Windows 64-bit / FL Studio)
+            1. Download and run **`FlexWarp-1.0.0-Windows-Setup.exe`** (installs `FlexWarp.vst3` directly to `C:\Program Files\Common Files\VST3\FlexWarp.vst3` + optional Standalone app).
+            2. In **FL Studio**: go to **Options → Manage Plugins → Find installed plugins** and add **FlexWarp** to any mixer track!
+
+            *(Or download `FlexWarp-1.0.0-Windows-VST3.zip` and extract `FlexWarp.vst3` manually to `C:\Program Files\Common Files\VST3\`.)*
+          files: |
+            dist/FlexWarp-1.0.0-Windows-Setup.exe
+            dist/FlexWarp-1.0.0-Windows-VST3.zip
+          make_latest: true
