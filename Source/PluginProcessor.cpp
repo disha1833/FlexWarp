@@ -7,7 +7,16 @@ namespace flexwarp {
 
 namespace {
 constexpr int kMaxUndoHistory = 64;
+
+inline float softLimitCeiling(float x) noexcept {
+    const float ax = std::abs(x);
+    if (ax <= 0.94f)
+        return x;
+    const float excess = ax - 0.94f;
+    const float limited = 0.94f + 0.055f * std::tanh(excess * 18.0f);
+    return (x >= 0.0f) ? limited : -limited;
 }
+} // namespace
 
 FlexWarpProcessor::FlexWarpProcessor()
     : AudioProcessor(BusesProperties()
@@ -24,7 +33,8 @@ FlexWarpProcessor::FlexWarpProcessor()
     apvts.addParameterListener("shortenBlend", this);
     apvts.addParameterListener("preserveAttack", this);
 
-    startThread(juce::Thread::Priority::normal);
+    // Run offline analysis & segment warping at low priority so FL Studio's audio thread is never starved
+    startThread(juce::Thread::Priority::low);
 }
 
 FlexWarpProcessor::~FlexWarpProcessor() {
@@ -97,6 +107,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout FlexWarpProcessor::createPar
 void FlexWarpProcessor::prepareToPlay(double sampleRate, int /*samplesPerBlock*/) {
     currentSampleRate.store(std::max(8000.0, sampleRate), std::memory_order_relaxed);
     metronome.prepare(sampleRate);
+    smoothPlayGain = 0.0f;
+    swapSmoothRemaining = 0;
+    lastOutSample[0] = lastOutSample[1] = 0.0f;
     targetRecRing.clear();
     refRecRing.clear();
     targetRecFifo.reset();
@@ -126,6 +139,9 @@ void FlexWarpProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     const double blockStartMs = juce::Time::getMillisecondCounterHiRes();
 
     const int numSamples = buffer.getNumSamples();
+    if (numSamples <= 0)
+        return;
+
     const auto mainInBus  = getBusBuffer(buffer, true, 0);
     auto mainOutBus       = getBusBuffer(buffer, false, 0);
     const bool hasSidechain = (getBusCount(true) > 1 && getBus(true, 1)->isEnabled());
@@ -160,7 +176,6 @@ void FlexWarpProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
             if (scScope.blockSize2 > 0)
                 copyIntoRing(refRecRing, scScope.startIndex2, scScope.blockSize2, scBus, scScope.blockSize1);
         }
-        notify();
     }
 
     // 2. Read DAW PlayHead info (BPM & host transport)
@@ -179,7 +194,9 @@ void FlexWarpProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     }
     hostPlaying.store(dawIsPlaying, std::memory_order_relaxed);
 
-    // 3. Grab immutable clip pointers safely (O(1) pointer copy, never blocks DSP)
+    // 3. Grab immutable clip pointers safely.
+    //    Because old clips are retained in `retiredClips` by the background worker for >= 500 ms,
+    //    these local shared_ptrs NEVER drop the refcount to 0 on the real-time audio thread!
     std::shared_ptr<const ImmutableAudioClip> activeClip;
     std::shared_ptr<const ImmutableAudioClip> refClip;
     const bool bypass = apvts.getRawParameterValue("bypassWarp")->load() > 0.5f;
@@ -200,64 +217,121 @@ void FlexWarpProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     const double effBpm  = getEffectiveBpm();
     const int64_t beat1  = beatOneOffsetSample.load(std::memory_order_relaxed);
 
-    // If we have a loaded clip and playback is active, render clip + reference + click
-    // If no clip is loaded (or recording), pass live DAW input through!
+    // Smooth 5 ms gain ramp step for click-free play/pause/stop transitions
+    const float rampStep = 1.0f / std::max(16.0f, static_cast<float>(0.005 * sr));
+
+    // If a newly rendered warped clip swapped in mid-playback, trigger a 6 ms anti-click blend
+    if (activeClip && activeClip->versionId != lastRenderedVersion) {
+        if (lastRenderedVersion != 0 && smoothPlayGain > 0.01f) {
+            swapSmoothTotal = std::max(32, static_cast<int>(0.006 * sr));
+            swapSmoothRemaining = swapSmoothTotal;
+            swapStartSample[0] = lastOutSample[0];
+            swapStartSample[1] = lastOutSample[1];
+        }
+        lastRenderedVersion = activeClip->versionId;
+    }
+
     if (activeClip != nullptr && !recordingActive.load(std::memory_order_relaxed)) {
         mainOutBus.clear();
 
-        if (shouldPlay) {
-            int64_t cursor = useDawPlay && dawSamplePos >= 0
+        if (shouldPlay || smoothPlayGain > 1e-4f) {
+            int64_t cursor = (useDawPlay && dawSamplePos >= 0)
                                  ? dawSamplePos
                                  : playheadSample.load(std::memory_order_relaxed);
 
             const int64_t clipLen = activeClip->buffer.getNumSamples();
             const int clipCh = activeClip->buffer.getNumChannels();
+            const float* clipPtr0 = clipCh > 0 ? activeClip->buffer.getReadPointer(0) : nullptr;
+            const float* clipPtr1 = clipCh > 1 ? activeClip->buffer.getReadPointer(1) : clipPtr0;
+
+            const int64_t refLen = refClip ? refClip->buffer.getNumSamples() : 0;
+            const int refCh = refClip ? refClip->buffer.getNumChannels() : 0;
+            const float* refPtr0 = (refVol > 0.0001f && refCh > 0) ? refClip->buffer.getReadPointer(0) : nullptr;
+            const float* refPtr1 = (refVol > 0.0001f && refCh > 1) ? refClip->buffer.getReadPointer(1) : refPtr0;
+
             const bool doLoop = loopEnabled.load(std::memory_order_relaxed) && !useDawPlay;
             const int64_t lStart = loopStartSample.load(std::memory_order_relaxed);
             const int64_t lEnd   = loopEndSample.load(std::memory_order_relaxed);
             const bool validLoop = doLoop && (lEnd > lStart + 64);
 
-            const int64_t refLen = refClip ? refClip->buffer.getNumSamples() : 0;
-            const int refCh = refClip ? refClip->buffer.getNumChannels() : 0;
+            float* out0 = outCh > 0 ? mainOutBus.getWritePointer(0) : nullptr;
+            float* out1 = outCh > 1 ? mainOutBus.getWritePointer(1) : nullptr;
+            const int64_t maxEnd = std::max(clipLen, refLen);
 
             for (int i = 0; i < numSamples; ++i) {
+                if (shouldPlay)
+                    smoothPlayGain = std::min(1.0f, smoothPlayGain + rampStep);
+                else
+                    smoothPlayGain = std::max(0.0f, smoothPlayGain - rampStep);
+
+                if (smoothPlayGain <= 1e-5f && !shouldPlay)
+                    break;
+
                 if (validLoop && cursor >= lEnd) {
                     cursor = lStart;
                     metronome.reset();
                 }
 
-                const float clickSample = metronome.processSample(cursor, effBpm, beat1, 4, clickOn, clickVol);
+                const float clickSample = shouldPlay
+                                              ? metronome.processSample(cursor, effBpm, beat1, 4, clickOn, clickVol)
+                                              : 0.0f;
 
-                for (int c = 0; c < outCh; ++c) {
-                    float outSample = clickSample;
-                    if (cursor >= 0 && cursor < clipLen && clipCh > 0) {
-                        outSample += activeClip->buffer.getSample(std::min(c, clipCh - 1), static_cast<int>(cursor));
-                    }
-                    if (refVol > 0.0001f && refClip && cursor >= 0 && cursor < refLen && refCh > 0) {
-                        outSample += refVol * refClip->buffer.getSample(std::min(c, refCh - 1), static_cast<int>(cursor));
-                    }
-                    mainOutBus.setSample(c, i, outSample);
+                float s0 = clickSample;
+                float s1 = clickSample;
+
+                if (cursor >= 0 && cursor < clipLen && clipPtr0 != nullptr) {
+                    s0 += clipPtr0[cursor];
+                    s1 += clipPtr1[cursor];
+                }
+                if (cursor >= 0 && cursor < refLen && refPtr0 != nullptr) {
+                    s0 += refVol * refPtr0[cursor];
+                    s1 += refVol * refPtr1[cursor];
                 }
 
-                ++cursor;
-                if (!useDawPlay && !validLoop && cursor >= std::max(clipLen, refLen)) {
-                    internalPlaying.store(false, std::memory_order_relaxed);
-                    cursor = 0;
-                    break;
+                s0 *= smoothPlayGain;
+                s1 *= smoothPlayGain;
+
+                if (swapSmoothRemaining > 0) {
+                    const float t = 1.0f - static_cast<float>(swapSmoothRemaining) / static_cast<float>(swapSmoothTotal);
+                    s0 = swapStartSample[0] * (1.0f - t) + s0 * t;
+                    s1 = swapStartSample[1] * (1.0f - t) + s1 * t;
+                    --swapSmoothRemaining;
+                }
+
+                // Inaudible -140 dBFS keep-alive pulse while actively playing so FL Studio's
+                // Smart Disable never suspends playback during quiet rests in guitar tracks.
+                const float keepAlive = ((++keepAliveTick & 1u) != 0u) ? 1e-7f : -1e-7f;
+                s0 = softLimitCeiling(s0) + keepAlive;
+                s1 = softLimitCeiling(s1) + keepAlive;
+
+                if (out0 != nullptr) out0[i] = s0;
+                if (out1 != nullptr) out1[i] = s1;
+                lastOutSample[0] = s0;
+                lastOutSample[1] = s1;
+
+                if (shouldPlay) {
+                    ++cursor;
+                    if (!useDawPlay && !validLoop && cursor >= maxEnd) {
+                        internalPlaying.store(false, std::memory_order_relaxed);
+                        cursor = 0;
+                        break;
+                    }
                 }
             }
 
             playheadSample.store(cursor, std::memory_order_relaxed);
         } else {
             metronome.reset();
+            lastOutSample[0] = lastOutSample[1] = 0.0f;
         }
     } else if (clickOn && shouldPlay) {
-        // Live passthrough with optional click while recording / empty
         int64_t cursor = (useDawPlay && dawSamplePos >= 0) ? dawSamplePos : playheadSample.load(std::memory_order_relaxed);
+        float* out0 = outCh > 0 ? mainOutBus.getWritePointer(0) : nullptr;
+        float* out1 = outCh > 1 ? mainOutBus.getWritePointer(1) : nullptr;
         for (int i = 0; i < numSamples; ++i) {
             const float clickSample = metronome.processSample(cursor, effBpm, beat1, 4, true, clickVol);
-            for (int c = 0; c < outCh; ++c)
-                mainOutBus.addSample(c, i, clickSample);
+            if (out0 != nullptr) out0[i] = softLimitCeiling(out0[i] + clickSample);
+            if (out1 != nullptr) out1[i] = softLimitCeiling(out1[i] + clickSample);
             ++cursor;
         }
         playheadSample.store(cursor, std::memory_order_relaxed);
@@ -271,14 +345,40 @@ void FlexWarpProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     cpuLoadPercent.store(prevPct * 0.92f + instantPct * 0.08f, std::memory_order_relaxed);
 }
 
-std::shared_ptr<ImmutableAudioClip> FlexWarpProcessor::readAndResampleFile(const juce::File& file,
-                                                                           uint64_t verId) const {
-    std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
+void FlexWarpProcessor::retireOldClipLocked(std::shared_ptr<const ImmutableAudioClip> oldClip) {
+    if (oldClip != nullptr)
+        retiredClips.push_back({ std::move(oldClip), juce::Time::getMillisecondCounterHiRes() });
+}
+
+void FlexWarpProcessor::sweepRetiredClips() {
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    std::vector<std::shared_ptr<const ImmutableAudioClip>> toFreeOutsideLock;
+    {
+        const juce::SpinLock::ScopedLockType sl(clipSwapLock);
+        auto it = retiredClips.begin();
+        while (it != retiredClips.end()) {
+            if ((now - it->retiredAtMs) > 600.0 && it->clip.use_count() == 1) {
+                toFreeOutsideLock.push_back(std::move(it->clip));
+                it = retiredClips.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    // `toFreeOutsideLock` destroys old multi-MB buffers safely here on the background thread!
+}
+
+std::shared_ptr<ImmutableAudioClip> FlexWarpProcessor::readAndResampleFromReader(
+    std::unique_ptr<juce::AudioFormatReader> reader,
+    const juce::String& name,
+    const juce::String& filePath,
+    uint64_t verId) const {
+
     if (!reader || reader->lengthInSamples <= 0)
         return nullptr;
 
     const int srcCh = std::clamp(static_cast<int>(reader->numChannels), 1, 2);
-    const int srcLen = static_cast<int>(std::min<int64_t>(reader->lengthInSamples, 44100LL * 60LL * 15LL)); // up to 15 min
+    const int srcLen = static_cast<int>(std::min<int64_t>(reader->lengthInSamples, 44100LL * 60LL * 15LL));
     juce::AudioBuffer<float> rawBuf(srcCh, srcLen);
     reader->read(&rawBuf, 0, srcLen, 0, true, srcCh > 1);
 
@@ -286,8 +386,8 @@ std::shared_ptr<ImmutableAudioClip> FlexWarpProcessor::readAndResampleFile(const
     const double srcSr = reader->sampleRate > 0.0 ? reader->sampleRate : targetSr;
 
     auto clip = std::make_shared<ImmutableAudioClip>();
-    clip->name = file.getFileNameWithoutExtension();
-    clip->filePath = file.getFullPathName();
+    clip->name = name.isEmpty() ? "Audio Clip" : name;
+    clip->filePath = filePath;
     clip->sampleRate = targetSr;
     clip->versionId = verId;
 
@@ -306,14 +406,11 @@ std::shared_ptr<ImmutableAudioClip> FlexWarpProcessor::readAndResampleFile(const
     return clip;
 }
 
-bool FlexWarpProcessor::loadTargetFile(const juce::File& file) {
-    const uint64_t verId = clipVersionCounter.fetch_add(1) + 1;
-    auto clip = readAndResampleFile(file, verId);
-    if (!clip)
-        return false;
-
+void FlexWarpProcessor::installTargetClip(std::shared_ptr<ImmutableAudioClip> clip) {
     {
         const juce::SpinLock::ScopedLockType sl(clipSwapLock);
+        retireOldClipLocked(std::move(targetClip));
+        retireOldClipLocked(std::move(warpedClip));
         targetClip = clip;
         warpedClip = clip;
     }
@@ -323,36 +420,89 @@ bool FlexWarpProcessor::loadTargetFile(const juce::File& file) {
         allCandidates.clear();
         undoStack.clear();
         redoStack.clear();
+        updateAtomicCountsLocked();
     }
 
+    hasTargetAtomic.store(true, std::memory_order_relaxed);
     playheadSample.store(0, std::memory_order_relaxed);
     beatOneOffsetSample.store(0, std::memory_order_relaxed);
     loopStartSample.store(0, std::memory_order_relaxed);
     loopEndSample.store(clip->buffer.getNumSamples(), std::memory_order_relaxed);
 
-    scheduleAnalyzeAndRender(true);
+    scheduleAnalyzeAndRender(true, 0.0);
     uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
+}
+
+void FlexWarpProcessor::installReferenceClip(std::shared_ptr<ImmutableAudioClip> clip) {
+    {
+        const juce::SpinLock::ScopedLockType sl(clipSwapLock);
+        retireOldClipLocked(std::move(referenceClip));
+        referenceClip = std::move(clip);
+    }
+    hasRefAtomic.store(true, std::memory_order_relaxed);
+    uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
+    notify();
+}
+
+bool FlexWarpProcessor::loadTargetFile(const juce::File& file) {
+    const uint64_t verId = clipVersionCounter.fetch_add(1) + 1;
+    std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
+    auto clip = readAndResampleFromReader(std::move(reader), file.getFileNameWithoutExtension(), file.getFullPathName(), verId);
+    if (!clip)
+        return false;
+
+    installTargetClip(std::move(clip));
     return true;
 }
 
 bool FlexWarpProcessor::loadReferenceFile(const juce::File& file) {
     const uint64_t verId = clipVersionCounter.fetch_add(1) + 1;
-    auto clip = readAndResampleFile(file, verId);
+    std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
+    auto clip = readAndResampleFromReader(std::move(reader), file.getFileNameWithoutExtension(), file.getFullPathName(), verId);
     if (!clip)
         return false;
 
-    {
-        const juce::SpinLock::ScopedLockType sl(clipSwapLock);
-        referenceClip = clip;
-    }
-    uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
+    installReferenceClip(std::move(clip));
+    return true;
+}
+
+bool FlexWarpProcessor::loadTargetFromMemory(const juce::MemoryBlock& audioBytes, const juce::String& displayName) {
+    if (audioBytes.getSize() < 44)
+        return false;
+    auto stream = std::make_unique<juce::MemoryInputStream>(audioBytes, true);
+    std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(std::move(stream)));
+    const uint64_t verId = clipVersionCounter.fetch_add(1) + 1;
+    auto clip = readAndResampleFromReader(std::move(reader), displayName, {}, verId);
+    if (!clip)
+        return false;
+
+    installTargetClip(std::move(clip));
+    return true;
+}
+
+bool FlexWarpProcessor::loadReferenceFromMemory(const juce::MemoryBlock& audioBytes, const juce::String& displayName) {
+    if (audioBytes.getSize() < 44)
+        return false;
+    auto stream = std::make_unique<juce::MemoryInputStream>(audioBytes, true);
+    std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(std::move(stream)));
+    const uint64_t verId = clipVersionCounter.fetch_add(1) + 1;
+    auto clip = readAndResampleFromReader(std::move(reader), displayName, {}, verId);
+    if (!clip)
+        return false;
+
+    installReferenceClip(std::move(clip));
     return true;
 }
 
 void FlexWarpProcessor::clearReferenceTrack() {
-    const juce::SpinLock::ScopedLockType sl(clipSwapLock);
-    referenceClip.reset();
+    {
+        const juce::SpinLock::ScopedLockType sl(clipSwapLock);
+        retireOldClipLocked(std::move(referenceClip));
+        referenceClip.reset();
+    }
+    hasRefAtomic.store(false, std::memory_order_relaxed);
     uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
+    notify();
 }
 
 void FlexWarpProcessor::startRecording(bool alsoRecordSidechainRef) {
@@ -365,6 +515,7 @@ void FlexWarpProcessor::startRecording(bool alsoRecordSidechainRef) {
     refRecFifo.reset();
     recordingSidechain.store(alsoRecordSidechainRef, std::memory_order_relaxed);
     recordingActive.store(true, std::memory_order_relaxed);
+    notify();
     uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -385,23 +536,7 @@ void FlexWarpProcessor::stopRecording() {
         clip->sampleRate = sr;
         clip->name = "Recorded Take";
         clip->versionId = verId;
-
-        {
-            const juce::SpinLock::ScopedLockType sl(clipSwapLock);
-            targetClip = clip;
-            warpedClip = clip;
-        }
-        {
-            std::lock_guard<std::mutex> lg(stateMutex);
-            warpMarkers.clear();
-            allCandidates.clear();
-            undoStack.clear();
-            redoStack.clear();
-        }
-        playheadSample.store(0, std::memory_order_relaxed);
-        loopStartSample.store(0, std::memory_order_relaxed);
-        loopEndSample.store(n, std::memory_order_relaxed);
-        scheduleAnalyzeAndRender(true);
+        installTargetClip(std::move(clip));
     }
 
     const int refN = static_cast<int>(recAccumRefL.size());
@@ -415,9 +550,7 @@ void FlexWarpProcessor::stopRecording() {
         rclip->sampleRate = sr;
         rclip->name = "Sidechain Reference";
         rclip->versionId = verId;
-
-        const juce::SpinLock::ScopedLockType sl(clipSwapLock);
-        referenceClip = rclip;
+        installReferenceClip(std::move(rclip));
     }
 
     uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
@@ -496,7 +629,8 @@ void FlexWarpProcessor::setManualBpm(double newBpm) {
     if (auto* p = apvts.getParameter("bpm"))
         p->setValueNotifyingHost(p->convertTo0to1(clamped));
     if (auto* sp = apvts.getParameter("syncToHost"))
-        sp->setValueNotifyingHost(0.0f); // Explicit manual BPM disables host lock automatically
+        sp->setValueNotifyingHost(0.0f);
+    uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
 }
 
 void FlexWarpProcessor::setBeatOneOffset(int64_t samplePos) {
@@ -538,11 +672,22 @@ std::vector<WarpMarker> FlexWarpProcessor::getWarpMarkers() const {
     return warpMarkers;
 }
 
+void FlexWarpProcessor::updateAtomicCountsLocked() {
+    const float sens = apvts.getRawParameterValue("sensitivity")->load();
+    const auto vis = TransientDetector::filterBySensitivity(allCandidates, sens);
+    cachedVisibleCount.store(static_cast<int>(vis.size()), std::memory_order_relaxed);
+    cachedMarkerCount.store(static_cast<int>(warpMarkers.size()), std::memory_order_relaxed);
+    canUndoAtomic.store(!undoStack.empty(), std::memory_order_relaxed);
+    canRedoAtomic.store(!redoStack.empty(), std::memory_order_relaxed);
+}
+
 void FlexWarpProcessor::pushUndoSnapshotLocked() {
     undoStack.push_back(warpMarkers);
     if (static_cast<int>(undoStack.size()) > kMaxUndoHistory)
         undoStack.erase(undoStack.begin());
     redoStack.clear();
+    canUndoAtomic.store(!undoStack.empty(), std::memory_order_relaxed);
+    canRedoAtomic.store(false, std::memory_order_relaxed);
 }
 
 int64_t FlexWarpProcessor::addOrPromoteMarkerAtSource(int64_t sourceSample) {
@@ -559,7 +704,6 @@ int64_t FlexWarpProcessor::addOrPromoteMarkerAtSource(int64_t sourceSample) {
 
     std::lock_guard<std::mutex> lg(stateMutex);
 
-    // If a marker already exists right here, just return its ID
     for (const auto& m : warpMarkers) {
         if (std::abs(m.sourceSample - sourceSample) < snapTol / 2)
             return m.id;
@@ -567,7 +711,6 @@ int64_t FlexWarpProcessor::addOrPromoteMarkerAtSource(int64_t sourceSample) {
 
     pushUndoSnapshotLocked();
 
-    // Check if there is a detected transient nearby to borrow its exact attack window
     int64_t attackLen = defaultAttack;
     for (const auto& c : allCandidates) {
         if (std::abs(c.samplePos - sourceSample) <= snapTol) {
@@ -577,7 +720,6 @@ int64_t FlexWarpProcessor::addOrPromoteMarkerAtSource(int64_t sourceSample) {
         }
     }
 
-    // Compute current warped timeline position for `sourceSample` by piecewise linear interpolation
     int64_t targetSample = sourceSample;
     if (!warpMarkers.empty()) {
         std::sort(warpMarkers.begin(), warpMarkers.end(),
@@ -595,9 +737,8 @@ int64_t FlexWarpProcessor::addOrPromoteMarkerAtSource(int64_t sourceSample) {
             prevSrc = m.sourceSample;
             prevDst = m.targetSample;
         }
-        if (!placed) {
+        if (!placed)
             targetSample = prevDst + (sourceSample - prevSrc);
-        }
     }
 
     WarpMarker nm;
@@ -610,8 +751,9 @@ int64_t FlexWarpProcessor::addOrPromoteMarkerAtSource(int64_t sourceSample) {
     warpMarkers.push_back(nm);
     std::sort(warpMarkers.begin(), warpMarkers.end(),
               [](const WarpMarker& a, const WarpMarker& b) { return a.sourceSample < b.sourceSample; });
+    updateAtomicCountsLocked();
 
-    scheduleAnalyzeAndRender(false);
+    scheduleAnalyzeAndRender(false, 0.0);
     uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
     return nm.id;
 }
@@ -636,11 +778,20 @@ void FlexWarpProcessor::moveMarkerTarget(int64_t markerId, int64_t newTargetSamp
             if (warpMarkers[i].targetSample != clamped) {
                 warpMarkers[i].targetSample = clamped;
                 warpMarkers[i].isManual = true;
-                scheduleAnalyzeAndRender(false);
+                // Coalesce rapid mouse drags (45 ms) so worker never gets flooded mid-drag!
+                scheduleAnalyzeAndRender(false, 45.0);
                 uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
             }
             return;
         }
+    }
+}
+
+void FlexWarpProcessor::endMarkerDrag() {
+    // Flush any debounced render immediately on mouse release
+    if (pendingRender.load(std::memory_order_acquire)) {
+        renderNotBeforeMs.store(0.0, std::memory_order_release);
+        notify();
     }
 }
 
@@ -651,7 +802,8 @@ void FlexWarpProcessor::removeMarker(int64_t markerId) {
     if (it != warpMarkers.end()) {
         pushUndoSnapshotLocked();
         warpMarkers.erase(it);
-        scheduleAnalyzeAndRender(false);
+        updateAtomicCountsLocked();
+        scheduleAnalyzeAndRender(false, 0.0);
         uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
     }
 }
@@ -668,7 +820,7 @@ void FlexWarpProcessor::quantizeMarker(int64_t markerId) {
             const int64_t lo = (i > 0) ? (warpMarkers[i - 1].targetSample + minGap) : 0;
             const int64_t hi = (i + 1 < warpMarkers.size()) ? (warpMarkers[i + 1].targetSample - minGap) : snapped;
             warpMarkers[i].targetSample = std::clamp(snapped, lo, std::max(lo, hi));
-            scheduleAnalyzeAndRender(false);
+            scheduleAnalyzeAndRender(false, 0.0);
             uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -692,7 +844,6 @@ void FlexWarpProcessor::quantizeAllVisibleTransients() {
 
     pushUndoSnapshotLocked();
 
-    // Merge visible candidates with any existing manual markers
     std::vector<WarpMarker> merged;
     merged.reserve(visible.size() + warpMarkers.size());
 
@@ -723,7 +874,6 @@ void FlexWarpProcessor::quantizeAllVisibleTransients() {
     std::sort(merged.begin(), merged.end(),
               [](const WarpMarker& a, const WarpMarker& b) { return a.sourceSample < b.sourceSample; });
 
-    // Quantize each marker while enforcing strict monotonicity & safe max stretch bounds
     int64_t prevDst = -minGap;
     for (auto& m : merged) {
         int64_t snapped = quantizeSampleToGrid(m.sourceSample, sr, q);
@@ -734,7 +884,8 @@ void FlexWarpProcessor::quantizeAllVisibleTransients() {
     }
 
     warpMarkers = std::move(merged);
-    scheduleAnalyzeAndRender(false);
+    updateAtomicCountsLocked();
+    scheduleAnalyzeAndRender(false, 0.0);
     uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -745,7 +896,7 @@ void FlexWarpProcessor::resetMarkersToSource() {
     pushUndoSnapshotLocked();
     for (auto& m : warpMarkers)
         m.targetSample = m.sourceSample;
-    scheduleAnalyzeAndRender(false);
+    scheduleAnalyzeAndRender(false, 0.0);
     uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -755,7 +906,8 @@ void FlexWarpProcessor::clearAllMarkers() {
         return;
     pushUndoSnapshotLocked();
     warpMarkers.clear();
-    scheduleAnalyzeAndRender(false);
+    updateAtomicCountsLocked();
+    scheduleAnalyzeAndRender(false, 0.0);
     uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -766,7 +918,8 @@ void FlexWarpProcessor::undo() {
     redoStack.push_back(warpMarkers);
     warpMarkers = std::move(undoStack.back());
     undoStack.pop_back();
-    scheduleAnalyzeAndRender(false);
+    updateAtomicCountsLocked();
+    scheduleAnalyzeAndRender(false, 0.0);
     uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
 }
 
@@ -777,18 +930,9 @@ void FlexWarpProcessor::redo() {
     undoStack.push_back(warpMarkers);
     warpMarkers = std::move(redoStack.back());
     redoStack.pop_back();
-    scheduleAnalyzeAndRender(false);
+    updateAtomicCountsLocked();
+    scheduleAnalyzeAndRender(false, 0.0);
     uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
-}
-
-bool FlexWarpProcessor::canUndo() const {
-    std::lock_guard<std::mutex> lg(stateMutex);
-    return !undoStack.empty();
-}
-
-bool FlexWarpProcessor::canRedo() const {
-    std::lock_guard<std::mutex> lg(stateMutex);
-    return !redoStack.empty();
 }
 
 std::shared_ptr<const ImmutableAudioClip> FlexWarpProcessor::getTargetClipSnapshot() const {
@@ -831,7 +975,7 @@ bool FlexWarpProcessor::exportQuantizedWav(const juce::File& targetFile) const {
     if (!writer)
         return false;
 
-    stream.release(); // writer now owns the stream
+    stream.release();
     return writer->writeFromAudioSampleBuffer(clip->buffer, 0, clip->buffer.getNumSamples());
 }
 
@@ -852,36 +996,54 @@ juce::File FlexWarpProcessor::prepareDragToDawWav() const {
 
 void FlexWarpProcessor::parameterChanged(const juce::String& parameterID, float /*newValue*/) {
     if (parameterID == "detectionMode") {
-        scheduleAnalyzeAndRender(true);
+        scheduleAnalyzeAndRender(true, 0.0);
     } else if (parameterID == "shortenBlend" || parameterID == "preserveAttack") {
-        scheduleAnalyzeAndRender(false);
+        scheduleAnalyzeAndRender(false, 45.0);
     } else if (parameterID == "sensitivity") {
+        {
+            std::lock_guard<std::mutex> lg(stateMutex);
+            updateAtomicCountsLocked();
+        }
         uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
     }
 }
 
-void FlexWarpProcessor::scheduleAnalyzeAndRender(bool needsReanalysis) {
+void FlexWarpProcessor::scheduleAnalyzeAndRender(bool needsReanalysis, double delayMs) {
     if (needsReanalysis)
         pendingAnalysis.store(true, std::memory_order_release);
     pendingRender.store(true, std::memory_order_release);
+    renderNotBeforeMs.store(delayMs > 0.0 ? (juce::Time::getMillisecondCounterHiRes() + delayMs) : 0.0,
+                            std::memory_order_release);
     notify();
 }
 
 void FlexWarpProcessor::run() {
     while (!threadShouldExit()) {
+        sweepRetiredClips();
+
         if (recordingActive.load(std::memory_order_relaxed)) {
             flushRecordingFifos();
-            wait(15);
+            wait(12);
+            continue;
+        }
+
+        const bool wantAnalyze = pendingAnalysis.load(std::memory_order_acquire);
+        const bool wantRender  = pendingRender.load(std::memory_order_acquire);
+
+        if (!wantAnalyze && !wantRender) {
+            wait(120);
+            continue;
+        }
+
+        const double notBefore = renderNotBeforeMs.load(std::memory_order_acquire);
+        const double now = juce::Time::getMillisecondCounterHiRes();
+        if (!wantAnalyze && notBefore > now) {
+            wait(static_cast<int>(std::clamp(notBefore - now, 5.0, 50.0)));
             continue;
         }
 
         const bool doAnalyze = pendingAnalysis.exchange(false, std::memory_order_acq_rel);
         const bool doRender  = pendingRender.exchange(false, std::memory_order_acq_rel);
-
-        if (!doAnalyze && !doRender) {
-            wait(100);
-            continue;
-        }
 
         auto src = getTargetClipSnapshot();
         if (!src || src->buffer.getNumSamples() <= 0)
@@ -896,6 +1058,7 @@ void FlexWarpProcessor::run() {
             {
                 std::lock_guard<std::mutex> lg(stateMutex);
                 allCandidates = std::move(analysis.candidates);
+                updateAtomicCountsLocked();
             }
             uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
         }
@@ -917,10 +1080,11 @@ void FlexWarpProcessor::run() {
             newWarped->sampleRate = src->sampleRate;
             newWarped->name = src->name;
             newWarped->filePath = src->filePath;
-            newWarped->versionId = src->versionId;
+            newWarped->versionId = clipVersionCounter.fetch_add(1) + 1;
 
             {
                 const juce::SpinLock::ScopedLockType sl(clipSwapLock);
+                retireOldClipLocked(std::move(warpedClip));
                 warpedClip = std::move(newWarped);
             }
             {
@@ -973,7 +1137,7 @@ void FlexWarpProcessor::setStateInformation(const void* data, int sizeInBytes) {
     const juce::String targetPath = state.getProperty("targetFilePath").toString();
     const juce::String refPath    = state.getProperty("referenceFilePath").toString();
     const int64_t savedBeat1      = static_cast<int64_t>(static_cast<juce::int64>(state.getProperty("beatOneOffsetSample", 0)));
-    followHost.store(static_cast<bool>(state.getProperty("followHost", true)));
+    followHost.store(static_cast<bool>(state.getProperty("followHost", false)));
     loopEnabled.store(static_cast<bool>(state.getProperty("loopEnabled", false)));
 
     std::vector<WarpMarker> restoredMarkers;
@@ -1006,7 +1170,8 @@ void FlexWarpProcessor::setStateInformation(const void* data, int sizeInBytes) {
         warpMarkers = std::move(restoredMarkers);
         for (const auto& m : warpMarkers)
             nextMarkerId = std::max(nextMarkerId, m.id + 1);
-        scheduleAnalyzeAndRender(false);
+        updateAtomicCountsLocked();
+        scheduleAnalyzeAndRender(false, 0.0);
     }
 }
 

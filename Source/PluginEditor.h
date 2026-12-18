@@ -1,6 +1,7 @@
 #pragma once
 
 #include "PluginProcessor.h"
+#include "platform/EdisonDropSupport.h"
 #include "ui/FlexLookAndFeel.h"
 #include "ui/WaveformTimeline.h"
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -8,7 +9,7 @@
 namespace flexwarp {
 
 /**
- * Draggable "Drag -> DAW" handle: drag directly onto FL Studio's Playlist
+ * Draggable "DRAG -> DAW" handle: drag directly onto FL Studio's Playlist
  * to drop the rendered 24-bit quantized WAV file.
  */
 class DragToDawHandle : public juce::Component,
@@ -60,12 +61,16 @@ public:
 
     void paint(juce::Graphics& g) override;
     void resized() override;
+    void parentHierarchyChanged() override;
+    void visibilityChanged() override;
     bool keyPressed(const juce::KeyPress& key) override;
 
 private:
     void timerCallback() override;
+    void attachEdisonDropTargetIfReady();
     void openTargetFilePicker();
     void openReferenceFilePicker();
+    void pasteAudioFromClipboard(bool intoReference);
     void handleTapTempo();
     void updateBpmDisplay();
     void updateStatusText();
@@ -74,10 +79,11 @@ private:
     FlexWarpProcessor& processor;
     FlexLookAndFeel lookAndFeel;
     juce::TooltipWindow tooltipWindow { this, 450 };
+    EdisonDropSupport edisonDrop;
     std::unique_ptr<juce::FileChooser> activeFileChooser;
     bool showMoreDrawer = false;
 
-    // Row 1 — Clean Primary Bar
+    // Row 1 - Clean Primary Bar
     juce::TextButton playBtn      { "Play" };
     juce::TextButton stopBtn      { "Stop" };
     juce::TextEditor bpmEditor;
@@ -94,7 +100,7 @@ private:
     DragToDawHandle dragToDawBtn;
     juce::TextButton moreBtn      { "More v" };
 
-    // Row 2 — Minimal Flex Strip (core musical controls only)
+    // Row 2 - Minimal Flex Strip (core musical controls only)
     juce::ComboBox modeBox;
     juce::Label sensLbl           { {}, "Sensitivity" };
     juce::Slider sensSlider;
@@ -103,9 +109,11 @@ private:
     juce::TextButton snapBtn      { "Snap" };
     juce::TextButton bypassBtn    { "Orig A/B" };
 
-    // Collapsible Row 3 — Secondary / Advanced Tools ("More" Drawer)
-    juce::TextButton loadTargetBtn   { "Replace Audio" };
-    juce::TextButton recBtn          { "Rec / Sidechain" };
+    // Collapsible Row 3 - Secondary / Advanced Tools ("More" Drawer)
+    juce::TextButton loadTargetBtn   { "Open Audio" };
+    juce::TextButton pasteEdisonBtn  { "Paste Edison" };
+    juce::TextButton recBtn          { "Rec" };
+    juce::TextButton syncPlayBtn     { "Sync Play" };
     juce::TextButton loopBtn         { "Loop" };
     juce::TextButton tapBpmBtn       { "Tap" };
     juce::TextButton halfBpmBtn      { "/2" };
@@ -120,9 +128,9 @@ private:
     juce::Slider refVolSlider;
     juce::TextButton atkProtectBtn   { "Keep Atk" };
     juce::TextButton clearMarkersBtn { "Clear" };
-    juce::TextButton exportBtn       { "Export WAV" };
+    juce::TextButton exportBtn       { "Export" };
 
-    // Main Interactive Canvas (2-slot Start Drop Screen -> Waveform Timeline)
+    // Main Interactive Canvas
     WaveformTimeline timeline;
 
     // Bottom Status Bar
@@ -147,6 +155,9 @@ private:
     std::vector<double> tapTimestampsMs;
     uint64_t lastObservedUiCounter = 0;
     bool lastHadReference = false;
+    int statusRefreshDiv = 0;
+    juce::String transientToastText;
+    double toastExpiresAtMs = 0.0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(FlexWarpEditor)
 };

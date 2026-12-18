@@ -23,6 +23,7 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
 
     timeline.onRequestLoadTarget    = [this] { openTargetFilePicker(); };
     timeline.onRequestLoadReference = [this] { openReferenceFilePicker(); };
+    timeline.onRequestPasteEdison   = [this] { pasteAudioFromClipboard(false); };
 
     auto& apvts = processor.getAPVTS();
 
@@ -42,19 +43,20 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     bpmEditor.setJustification(juce::Justification::centred);
     bpmEditor.setInputRestrictions(6, "0123456789.");
     bpmEditor.setFont(juce::FontOptions(13.5f, juce::Font::bold));
-    bpmEditor.setTooltip("Manual BPM — type a value and press Enter");
+    bpmEditor.setTooltip("Manual BPM - type a value and press Enter");
     bpmEditor.onReturnKey = [this] {
         const double val = bpmEditor.getText().getDoubleValue();
         if (val >= 30.0 && val <= 300.0)
             processor.setManualBpm(val);
         updateBpmDisplay();
+        timeline.invalidateCache();
         timeline.repaint();
     };
     bpmEditor.onFocusLost = bpmEditor.onReturnKey;
 
     syncBpmBtn.setClickingTogglesState(true);
     syncBpmBtn.setColour(juce::TextButton::buttonOnColourId, Theme::accentGreen);
-    syncBpmBtn.setTooltip("OFF = Manual BPM. ON = Sync to DAW BPM.");
+    syncBpmBtn.setTooltip("OFF = Manual BPM. ON = Sync BPM to DAW.");
     syncBpmAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(apvts, "syncToHost", syncBpmBtn);
 
     gridBox.addItemList({ "1/4", "1/8", "1/16", "1/32", "1/8T", "1/16T" }, 1);
@@ -72,7 +74,7 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     clickAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(apvts, "clickEnabled", clickBtn);
 
     loadRefBtn.setColour(juce::TextButton::buttonColourId, Theme::accentViolet.withAlpha(0.22f));
-    loadRefBtn.setTooltip("Load optional Reference Track (or drag & drop one onto the canvas)");
+    loadRefBtn.setTooltip("Load optional Reference Track (or drag & drop from Explorer / Edison)");
     loadRefBtn.onClick = [this] { openReferenceFilePicker(); };
 
     refModeBtn.setTooltip("Toggle Reference view: Split Lane vs Ghost Overlay");
@@ -99,7 +101,7 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     undoBtn.onClick = [this] { processor.undo(); timeline.repaint(); };
     redoBtn.onClick = [this] { processor.redo(); timeline.repaint(); };
 
-    moreBtn.setTooltip("Show or hide extra options (Tap Tempo, Strength, Swing, Click/Ref Vol, Sidechain Rec, Export)");
+    moreBtn.setTooltip("Show or hide extra options (Paste Edison, Sync Play, Tap Tempo, Strength, Swing, Vol, Sidechain Rec, Export)");
     moreBtn.onClick = [this] {
         showMoreDrawer = !showMoreDrawer;
         moreBtn.setButtonText(showMoreDrawer ? "More ^" : "More v");
@@ -131,17 +133,26 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     bypassAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(apvts, "bypassWarp", bypassBtn);
 
     // --- Row 3 (Collapsible More Drawer) ---
-    loadTargetBtn.setTooltip("Replace the target audio file");
+    loadTargetBtn.setTooltip("Open/replace target audio file");
     loadTargetBtn.onClick = [this] { openTargetFilePicker(); };
 
+    pasteEdisonBtn.setTooltip("Paste copied audio from FL Studio Edison or clipboard (Ctrl+V = Target, Shift+Ctrl+V = Reference)");
+    pasteEdisonBtn.onClick = [this] { pasteAudioFromClipboard(false); };
+
     recBtn.setColour(juce::TextButton::buttonOnColourId, Theme::accentRed);
-    recBtn.setTooltip("Record live from DAW track (also captures VST3 Sidechain bus as Reference if routed)");
+    recBtn.setTooltip("Record live from mixer track (captures Edison above this slot, plus Sidechain Reference if routed)");
     recBtn.onClick = [this] {
         if (processor.isRecording())
             processor.stopRecording();
         else
             processor.startRecording(true);
     };
+
+    syncPlayBtn.setClickingTogglesState(true);
+    syncPlayBtn.setToggleState(processor.isFollowingHostTransport(), juce::dontSendNotification);
+    syncPlayBtn.setColour(juce::TextButton::buttonOnColourId, Theme::accentGreen);
+    syncPlayBtn.setTooltip("ON = Follow DAW Playlist transport cursor. OFF = Independent smooth audition Play.");
+    syncPlayBtn.onClick = [this] { processor.setFollowHostTransport(syncPlayBtn.getToggleState()); };
 
     loopBtn.setClickingTogglesState(true);
     loopBtn.setColour(juce::TextButton::buttonOnColourId, Theme::accentGold);
@@ -198,7 +209,6 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     cpuLabel.setColour(juce::Label::textColourId, Theme::accentGreen);
     cpuLabel.setJustificationType(juce::Justification::centredRight);
 
-    // Add primary & canvas children
     for (juce::Component* c : std::initializer_list<juce::Component*> {
              &playBtn, &stopBtn, &bpmEditor, &syncBpmBtn, &gridBox, &quantizeBtn, &clickBtn,
              &loadRefBtn, &refModeBtn, &refMuteBtn, &clearRefBtn, &undoBtn, &redoBtn, &dragToDawBtn, &moreBtn,
@@ -207,9 +217,8 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
         addAndMakeVisible(c);
     }
 
-    // Add collapsible More drawer children
     for (juce::Component* c : std::initializer_list<juce::Component*> {
-             &loadTargetBtn, &recBtn, &loopBtn, &tapBpmBtn, &halfBpmBtn, &doubleBpmBtn,
+             &loadTargetBtn, &pasteEdisonBtn, &recBtn, &syncPlayBtn, &loopBtn, &tapBpmBtn, &halfBpmBtn, &doubleBpmBtn,
              &strengthLbl, &strengthSlider, &swingLbl, &swingSlider,
              &clickVolLbl, &clickVolSlider, &refVolLbl, &refVolSlider,
              &atkProtectBtn, &clearMarkersBtn, &exportBtn }) {
@@ -219,12 +228,46 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     updateDrawerVisibility();
     updateBpmDisplay();
     updateStatusText();
+    attachEdisonDropTargetIfReady();
     startTimerHz(30);
 }
 
 FlexWarpEditor::~FlexWarpEditor() {
     stopTimer();
+    edisonDrop.detach();
     setLookAndFeel(nullptr);
+}
+
+void FlexWarpEditor::parentHierarchyChanged() {
+    attachEdisonDropTargetIfReady();
+}
+
+void FlexWarpEditor::visibilityChanged() {
+    if (isShowing())
+        attachEdisonDropTargetIfReady();
+}
+
+void FlexWarpEditor::attachEdisonDropTargetIfReady() {
+    if (getPeer() == nullptr)
+        return;
+
+    EdisonDropSupport::Callbacks cb;
+    cb.onDragHover = [this](bool active, juce::Point<int> editorPos, int count) {
+        const auto tlPos = timeline.getLocalPoint(this, editorPos);
+        timeline.handleExternalDragHover(active, tlPos, count);
+    };
+    cb.onFilesDropped = [this](const juce::StringArray& files, juce::Point<int> editorPos) {
+        const auto tlPos = timeline.getLocalPoint(this, editorPos);
+        timeline.handleExternalFilesDropped(files, tlPos);
+        resized();
+    };
+    cb.onWaveMemoryDropped = [this](const juce::MemoryBlock& wavBytes, const juce::String& name, juce::Point<int> editorPos) {
+        const auto tlPos = timeline.getLocalPoint(this, editorPos);
+        timeline.handleExternalWaveMemoryDropped(wavBytes, name, tlPos);
+        resized();
+    };
+
+    edisonDrop.attachToComponent(this, std::move(cb));
 }
 
 void FlexWarpEditor::openTargetFilePicker() {
@@ -255,9 +298,35 @@ void FlexWarpEditor::openReferenceFilePicker() {
     });
 }
 
+void FlexWarpEditor::pasteAudioFromClipboard(bool intoReference) {
+    juce::File clipFile;
+    juce::MemoryBlock wavBytes;
+    juce::String name;
+
+    bool ok = false;
+    if (EdisonDropSupport::readAudioFromSystemClipboard(clipFile, wavBytes, name)) {
+        if (wavBytes.getSize() >= 44) {
+            ok = intoReference ? processor.loadReferenceFromMemory(wavBytes, name)
+                               : processor.loadTargetFromMemory(wavBytes, name);
+        } else if (clipFile.existsAsFile()) {
+            ok = intoReference ? processor.loadReferenceFile(clipFile)
+                               : processor.loadTargetFile(clipFile);
+        }
+    }
+
+    transientToastText = ok
+        ? (intoReference ? ("Loaded Reference from clipboard: " + name)
+                         : ("Loaded Target from clipboard: " + name))
+        : "No audio found in clipboard (in Edison, press Ctrl+C first, then Ctrl+V here)";
+    toastExpiresAtMs = juce::Time::getMillisecondCounterHiRes() + 3500.0;
+    resized();
+    timeline.repaint();
+    updateStatusText();
+}
+
 void FlexWarpEditor::updateDrawerVisibility() {
     for (juce::Component* c : std::initializer_list<juce::Component*> {
-             &loadTargetBtn, &recBtn, &loopBtn, &tapBpmBtn, &halfBpmBtn, &doubleBpmBtn,
+             &loadTargetBtn, &pasteEdisonBtn, &recBtn, &syncPlayBtn, &loopBtn, &tapBpmBtn, &halfBpmBtn, &doubleBpmBtn,
              &strengthLbl, &strengthSlider, &swingLbl, &swingSlider,
              &clickVolLbl, &clickVolSlider, &refVolLbl, &refVolSlider,
              &atkProtectBtn, &clearMarkersBtn, &exportBtn }) {
@@ -296,7 +365,7 @@ void FlexWarpEditor::resized() {
     auto drawer = showMoreDrawer ? area.removeFromTop(kDrawerH).reduced(10, 6) : juce::Rectangle<int>();
     auto footer = area.removeFromBottom(kFooterH).reduced(10, 2);
 
-    const bool hasRef = (processor.getReferenceClipSnapshot() != nullptr);
+    const bool hasRef = processor.hasReferenceClip();
     refModeBtn.setVisible(hasRef);
     refMuteBtn.setVisible(hasRef);
     clearRefBtn.setVisible(hasRef);
@@ -322,13 +391,12 @@ void FlexWarpEditor::resized() {
         clearRefBtn.setBounds(row1.removeFromLeft(24));
     }
 
-    // Right side of Row 1
     moreBtn.setBounds(row1.removeFromRight(66));       row1.removeFromRight(8);
     dragToDawBtn.setBounds(row1.removeFromRight(96));  row1.removeFromRight(10);
     redoBtn.setBounds(row1.removeFromRight(46));       row1.removeFromRight(4);
     undoBtn.setBounds(row1.removeFromRight(46));
 
-    // --- Row 2: Minimal Flex Strip (5 spacious controls) ---
+    // --- Row 2: Minimal Flex Strip ---
     modeBox.setBounds(row2.removeFromLeft(120));       row2.removeFromLeft(16);
     sensLbl.setBounds(row2.removeFromLeft(68));        row2.removeFromLeft(6);
     sensSlider.setBounds(row2.removeFromLeft(130));    row2.removeFromLeft(18);
@@ -340,30 +408,31 @@ void FlexWarpEditor::resized() {
 
     // --- Collapsible Row 3: More Drawer ---
     if (showMoreDrawer) {
-        loadTargetBtn.setBounds(drawer.removeFromLeft(94)); drawer.removeFromLeft(6);
-        recBtn.setBounds(drawer.removeFromLeft(104));       drawer.removeFromLeft(6);
-        loopBtn.setBounds(drawer.removeFromLeft(46));       drawer.removeFromLeft(10);
+        loadTargetBtn.setBounds(drawer.removeFromLeft(78));  drawer.removeFromLeft(4);
+        pasteEdisonBtn.setBounds(drawer.removeFromLeft(84)); drawer.removeFromLeft(4);
+        recBtn.setBounds(drawer.removeFromLeft(36));         drawer.removeFromLeft(4);
+        syncPlayBtn.setBounds(drawer.removeFromLeft(66));    drawer.removeFromLeft(4);
+        loopBtn.setBounds(drawer.removeFromLeft(42));        drawer.removeFromLeft(8);
 
-        tapBpmBtn.setBounds(drawer.removeFromLeft(36));     drawer.removeFromLeft(3);
-        halfBpmBtn.setBounds(drawer.removeFromLeft(26));    drawer.removeFromLeft(2);
-        doubleBpmBtn.setBounds(drawer.removeFromLeft(26));  drawer.removeFromLeft(10);
+        tapBpmBtn.setBounds(drawer.removeFromLeft(34));      drawer.removeFromLeft(2);
+        halfBpmBtn.setBounds(drawer.removeFromLeft(24));     drawer.removeFromLeft(2);
+        doubleBpmBtn.setBounds(drawer.removeFromLeft(24));   drawer.removeFromLeft(8);
 
-        strengthLbl.setBounds(drawer.removeFromLeft(24));
-        strengthSlider.setBounds(drawer.removeFromLeft(56)); drawer.removeFromLeft(6);
-        swingLbl.setBounds(drawer.removeFromLeft(28));
-        swingSlider.setBounds(drawer.removeFromLeft(52));    drawer.removeFromLeft(8);
+        strengthLbl.setBounds(drawer.removeFromLeft(22));
+        strengthSlider.setBounds(drawer.removeFromLeft(48)); drawer.removeFromLeft(4);
+        swingLbl.setBounds(drawer.removeFromLeft(26));
+        swingSlider.setBounds(drawer.removeFromLeft(46));    drawer.removeFromLeft(6);
 
-        clickVolLbl.setBounds(drawer.removeFromLeft(34));
-        clickVolSlider.setBounds(drawer.removeFromLeft(56)); drawer.removeFromLeft(6);
-        refVolLbl.setBounds(drawer.removeFromLeft(26));
-        refVolSlider.setBounds(drawer.removeFromLeft(56));   drawer.removeFromLeft(8);
+        clickVolLbl.setBounds(drawer.removeFromLeft(32));
+        clickVolSlider.setBounds(drawer.removeFromLeft(48)); drawer.removeFromLeft(4);
+        refVolLbl.setBounds(drawer.removeFromLeft(24));
+        refVolSlider.setBounds(drawer.removeFromLeft(48));   drawer.removeFromLeft(6);
 
-        exportBtn.setBounds(drawer.removeFromRight(82));     drawer.removeFromRight(6);
-        clearMarkersBtn.setBounds(drawer.removeFromRight(48)); drawer.removeFromRight(6);
-        atkProtectBtn.setBounds(drawer.removeFromRight(68));
+        exportBtn.setBounds(drawer.removeFromRight(56));      drawer.removeFromRight(4);
+        clearMarkersBtn.setBounds(drawer.removeFromRight(44)); drawer.removeFromRight(4);
+        atkProtectBtn.setBounds(drawer.removeFromRight(62));
     }
 
-    // --- Timeline Canvas & Footer ---
     timeline.setBounds(area);
     cpuLabel.setBounds(footer.removeFromRight(170));
     statusLabel.setBounds(footer);
@@ -394,62 +463,89 @@ void FlexWarpEditor::handleTapTempo() {
 
 void FlexWarpEditor::updateBpmDisplay() {
     if (!bpmEditor.hasKeyboardFocus(true)) {
-        bpmEditor.setText(juce::String(processor.getEffectiveBpm(), 1), false);
+        const juce::String text = juce::String(processor.getEffectiveBpm(), 1);
+        if (bpmEditor.getText() != text)
+            bpmEditor.setText(text, false);
     }
 }
 
 void FlexWarpEditor::updateStatusText() {
-    const bool hasTarget = (processor.getTargetClipSnapshot() != nullptr);
-    const auto visible = processor.getVisibleCandidates();
-    const auto markers = processor.getWarpMarkers();
-    const auto stats = processor.getLastRenderStats();
-    const bool busy = processor.isBackgroundBusy();
-
-    juce::String status;
-    if (processor.isRecording()) {
-        status = "Recording live audio (+ sidechain reference if routed)... click Rec again to finish.";
-    } else if (!hasTarget) {
-        status = "Drop your target audio (and optional reference track) above, or use Click with Manual BPM.";
-    } else if (busy) {
-        status = "Analyzing transients / rendering warped segments...";
+    const double now = juce::Time::getMillisecondCounterHiRes();
+    if (transientToastText.isNotEmpty() && now < toastExpiresAtMs) {
+        statusLabel.setText(transientToastText, juce::dontSendNotification);
     } else {
-        status = "Transients: " + juce::String(visible.size())
-               + "   |   Markers: " + juce::String(markers.size());
-        if (stats.totalSegments > 0) {
-            status += "   |   Warp: " + juce::String(stats.renderTimeMs, 1) + " ms ("
-                    + juce::String(stats.cachedSegments) + " cached)";
+        transientToastText.clear();
+        const bool hasTarget = processor.hasTargetClip();
+        const int visibleCount = processor.getVisibleCandidateCountFast();
+        const int markerCount = processor.getWarpMarkerCountFast();
+        const bool busy = processor.isBackgroundBusy();
+
+        juce::String status;
+        if (processor.isRecording()) {
+            status = "Recording live audio (+ sidechain reference if routed)... click Rec again to finish.";
+        } else if (!hasTarget) {
+            status = "Drop audio or drag from Edison above, press Ctrl+V to paste, or use Click with Manual BPM.";
+        } else if (busy) {
+            status = "Analyzing transients / rendering warped segments...";
+        } else {
+            status = "Transients: " + juce::String(visibleCount)
+                   + "  |  Markers: " + juce::String(markerCount)
+                   + "  |  Wheel: Zoom  |  Alt+Drag: Free Warp  |  Dbl-Click: Add/Del  |  Ctrl+V: Paste Edison";
         }
-        status += "   |   Wheel: Zoom  ·  Alt+Drag: Free Warp  ·  Dbl-Click: Add/Remove";
+        if (statusLabel.getText() != status)
+            statusLabel.setText(status, juce::dontSendNotification);
     }
-    statusLabel.setText(status, juce::dontSendNotification);
 
     const float cpu = processor.getCpuLoadPercent();
-    cpuLabel.setText("Audio CPU: " + juce::String(cpu, 2) + "%", juce::dontSendNotification);
-    cpuLabel.setColour(juce::Label::textColourId,
-                       cpu < 3.0f ? Theme::accentGreen : (cpu < 10.0f ? Theme::accentGold : Theme::accentRed));
+    const juce::String cpuStr = "Audio CPU: " + juce::String(cpu, 2) + "%";
+    if (cpuLabel.getText() != cpuStr) {
+        cpuLabel.setText(cpuStr, juce::dontSendNotification);
+        cpuLabel.setColour(juce::Label::textColourId,
+                           cpu < 3.0f ? Theme::accentGreen : (cpu < 10.0f ? Theme::accentGold : Theme::accentRed));
+    }
 }
 
 void FlexWarpEditor::timerCallback() {
-    playBtn.setToggleState(processor.isPlaying(), juce::dontSendNotification);
-    playBtn.setButtonText(processor.isPlaying() ? "Pause" : "Play");
-    recBtn.setToggleState(processor.isRecording(), juce::dontSendNotification);
-    loopBtn.setToggleState(processor.isLoopEnabled(), juce::dontSendNotification);
+    attachEdisonDropTargetIfReady();
+
+    const bool playing = processor.isPlaying();
+    const bool recording = processor.isRecording();
+
+    if (playBtn.getToggleState() != playing) {
+        playBtn.setToggleState(playing, juce::dontSendNotification);
+        playBtn.setButtonText(playing ? "Pause" : "Play");
+    }
+    if (recBtn.getToggleState() != recording)
+        recBtn.setToggleState(recording, juce::dontSendNotification);
+    if (loopBtn.getToggleState() != processor.isLoopEnabled())
+        loopBtn.setToggleState(processor.isLoopEnabled(), juce::dontSendNotification);
+
     undoBtn.setEnabled(processor.canUndo());
     redoBtn.setEnabled(processor.canRedo());
 
-    const bool hasRef = (processor.getReferenceClipSnapshot() != nullptr);
+    const bool hasRef = processor.hasReferenceClip();
     if (hasRef != lastHadReference) {
         lastHadReference = hasRef;
         resized();
     }
 
-    updateBpmDisplay();
-    updateStatusText();
-
     const uint64_t uiVer = processor.getUiChangeCounter();
-    if (uiVer != lastObservedUiCounter || processor.isPlaying() || processor.isRecording()) {
+    const bool uiChanged = (uiVer != lastObservedUiCounter);
+    if (uiChanged) {
         lastObservedUiCounter = uiVer;
+        updateBpmDisplay();
+        updateStatusText();
         timeline.repaint();
+    } else {
+        // Refresh status/CPU text cleanly at ~6 Hz instead of 30 Hz
+        if (++statusRefreshDiv >= 5) {
+            statusRefreshDiv = 0;
+            updateBpmDisplay();
+            updateStatusText();
+        }
+        // During playback, timeline.paint() only blits the cached bitmap + 1 playhead line!
+        if (playing || recording)
+            timeline.repaint();
     }
 }
 
@@ -459,6 +555,10 @@ bool FlexWarpEditor::keyPressed(const juce::KeyPress& key) {
         return true;
     }
     if (key.getModifiers().isCommandDown()) {
+        if (key.getKeyCode() == 'V' || key.getKeyCode() == 'v') {
+            pasteAudioFromClipboard(key.getModifiers().isShiftDown());
+            return true;
+        }
         if (key.getKeyCode() == 'Z' || key.getKeyCode() == 'z') {
             if (key.getModifiers().isShiftDown())
                 processor.redo();

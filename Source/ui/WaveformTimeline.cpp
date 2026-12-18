@@ -1,6 +1,7 @@
 #include "WaveformTimeline.h"
 #include <algorithm>
 #include <cmath>
+#include <vector>
 
 namespace flexwarp {
 
@@ -11,6 +12,7 @@ WaveformTimeline::WaveformTimeline(FlexWarpProcessor& p)
 
 void WaveformTimeline::setReferenceDisplayMode(ReferenceDisplayMode mode) {
     refDisplayMode = mode;
+    cacheDirty = true;
     repaint();
 }
 
@@ -18,6 +20,7 @@ void WaveformTimeline::resetZoom() {
     viewStartSample = 0.0;
     viewLengthSamples = static_cast<double>(std::max<int64_t>(44100, getTimelineTotalSamples()));
     autoFitPending = false;
+    cacheDirty = true;
     repaint();
 }
 
@@ -28,15 +31,14 @@ juce::Rectangle<int> WaveformTimeline::getRulerBounds() const {
 juce::Rectangle<int> WaveformTimeline::getRefHintBounds() const {
     if (!showRefDropHint)
         return {};
-    if (processor.getTargetClipSnapshot() == nullptr || processor.getReferenceClipSnapshot() != nullptr)
+    if (!processor.hasTargetClip() || processor.hasReferenceClip())
         return {};
     return getLocalBounds().withTrimmedTop(kRulerHeight).removeFromTop(kRefHintHeight);
 }
 
 juce::Rectangle<int> WaveformTimeline::getRefLaneBounds() const {
     auto body = getLocalBounds().withTrimmedTop(kRulerHeight);
-    const bool hasRef = (processor.getReferenceClipSnapshot() != nullptr);
-    if (!hasRef || refDisplayMode == ReferenceDisplayMode::GhostOverlay)
+    if (!processor.hasReferenceClip() || refDisplayMode == ReferenceDisplayMode::GhostOverlay)
         return {};
     return body.removeFromTop(std::max(72, body.getHeight() / 3));
 }
@@ -55,16 +57,23 @@ juce::Rectangle<int> WaveformTimeline::getMainLaneBounds() const {
 }
 
 std::pair<juce::Rectangle<int>, juce::Rectangle<int>> WaveformTimeline::getStartDropCardBounds() const {
-    auto area = getLocalBounds().reduced(36, 32);
+    auto area = getLocalBounds().reduced(36, 36);
     const int cardW = std::min(430, (area.getWidth() - 24) / 2);
-    const int cardH = std::min(280, area.getHeight() - 36);
+    const int cardH = std::min(260, area.getHeight() - 68);
     const int totalW = cardW * 2 + 24;
     const int startX = area.getCentreX() - totalW / 2;
-    const int startY = area.getCentreY() - cardH / 2 + 12;
+    const int startY = area.getCentreY() - cardH / 2;
 
     juce::Rectangle<int> card1(startX, startY, cardW, cardH);
     juce::Rectangle<int> card2(startX + cardW + 24, startY, cardW, cardH);
     return { card1, card2 };
+}
+
+juce::Rectangle<int> WaveformTimeline::getStartPasteButtonBounds() const {
+    const auto [card1, card2] = getStartDropCardBounds();
+    const int w = 280;
+    const int h = 30;
+    return { getWidth() / 2 - w / 2, std::min(getHeight() - h - 10, card1.getBottom() + 14), w, h };
 }
 
 int64_t WaveformTimeline::getTimelineTotalSamples() const {
@@ -129,8 +138,35 @@ int64_t WaveformTimeline::mapWarpedToSourceSample(int64_t warpedSample,
 }
 
 void WaveformTimeline::resized() {
+    cacheDirty = true;
     if (autoFitPending)
         resetZoom();
+}
+
+WaveformTimeline::CacheKey WaveformTimeline::buildCurrentCacheKey() const {
+    const auto q = processor.getQuantizeSettings();
+    const auto [lStart, lEnd] = processor.getLoopRegion();
+
+    CacheKey k;
+    k.width = getWidth();
+    k.height = getHeight();
+    k.uiCounter = processor.getUiChangeCounter();
+    k.viewStartQ = static_cast<int64_t>(std::llround(viewStartSample));
+    k.viewLenQ = static_cast<int64_t>(std::llround(viewLengthSamples));
+    k.refMode = static_cast<int>(refDisplayMode);
+    k.bypass = processor.getAPVTS().getRawParameterValue("bypassWarp")->load() > 0.5f;
+    k.bpmQ = static_cast<int>(std::llround(q.bpm * 100.0));
+    k.grid = static_cast<int>(q.grid);
+    k.swingQ = static_cast<int>(std::llround(q.swing * 1000.0f));
+    k.beat1 = q.beatOneOffsetSample;
+    k.showRefHint = showRefDropHint;
+    k.loopOn = processor.isLoopEnabled();
+    k.loopStart = lStart;
+    k.loopEnd = lEnd;
+    k.activeHoverMarker = (draggedMarkerId >= 0 ? draggedMarkerId : hoveredMarkerId);
+    k.activeHoverCand = hoveredCandidateIdx;
+    k.activeHoverCard = hoveredStartCard;
+    return k;
 }
 
 void WaveformTimeline::drawStartDropScreen(juce::Graphics& g) const {
@@ -139,14 +175,13 @@ void WaveformTimeline::drawStartDropScreen(juce::Graphics& g) const {
     const auto [card1, card2] = getStartDropCardBounds();
     const auto refSnap = processor.getReferenceClipSnapshot();
 
-    // Clean centered title above the two slots
-    auto titleArea = juce::Rectangle<int>(0, std::max(12, card1.getY() - 52), getWidth(), 40);
+    auto titleArea = juce::Rectangle<int>(0, std::max(10, card1.getY() - 50), getWidth(), 40);
     g.setColour(Theme::textPrimary);
     g.setFont(juce::FontOptions(18.0f, juce::Font::bold));
-    g.drawText("Drop Your Audio to Start Quantizing", titleArea.withHeight(22), juce::Justification::centred);
+    g.drawText("Drop Audio to Start Quantizing", titleArea.withHeight(22), juce::Justification::centred);
     g.setColour(Theme::textMuted);
     g.setFont(juce::FontOptions(12.5f));
-    g.drawText("Drop 1 or 2 files at once — or click either slot to browse",
+    g.drawText("Drag from Explorer, FL Browser, or Edison - or click a slot to browse",
                titleArea.withTrimmedTop(22), juce::Justification::centred);
 
     auto drawCard = [&](juce::Rectangle<int> rect,
@@ -164,7 +199,6 @@ void WaveformTimeline::drawStartDropScreen(juce::Graphics& g) const {
                                : (hovered ? Theme::controlBg.withAlpha(0.9f) : Theme::panelBg));
         g.fillRoundedRectangle(rf, 12.0f);
 
-        // Clean border (solid when hovered/dragged/loaded, subtle dashed otherwise)
         g.setColour((dragTarget || hovered || loaded) ? accent.withAlpha(0.9f) : Theme::border);
         if (dragTarget || hovered || loaded) {
             g.drawRoundedRectangle(rf.reduced(0.75f), 12.0f, dragTarget ? 2.2f : 1.5f);
@@ -177,17 +211,15 @@ void WaveformTimeline::drawStartDropScreen(juce::Graphics& g) const {
             g.fillPath(dashed);
         }
 
-        // Step badge pill
-        auto badge = juce::Rectangle<float>(rf.getCentreX() - 48.0f, rf.getY() + 26.0f, 96.0f, 22.0f);
+        auto badge = juce::Rectangle<float>(rf.getCentreX() - 52.0f, rf.getY() + 22.0f, 104.0f, 22.0f);
         g.setColour(accent.withAlpha(loaded ? 0.28f : 0.16f));
         g.fillRoundedRectangle(badge, 11.0f);
         g.setColour(accent);
         g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
         g.drawText(loaded ? "LOADED" : stepBadge, badge.toNearestInt(), juce::Justification::centred);
 
-        // Minimal waveform icon glyph
         const float cx = rf.getCentreX();
-        const float cy = rf.getY() + 86.0f;
+        const float cy = rf.getY() + 80.0f;
         const float heights[7] = { 10.0f, 22.0f, 34.0f, 18.0f, 30.0f, 20.0f, 10.0f };
         g.setColour(accent.withAlpha(loaded ? 0.95f : 0.7f));
         for (int i = 0; i < 7; ++i) {
@@ -196,32 +228,31 @@ void WaveformTimeline::drawStartDropScreen(juce::Graphics& g) const {
             g.fillRoundedRectangle(bx, cy - bh * 0.5f, 4.0f, bh, 2.0f);
         }
 
-        // Heading & subtitle
         g.setColour(Theme::textPrimary);
         g.setFont(juce::FontOptions(16.0f, juce::Font::bold));
         g.drawText(loaded ? loadedName : heading,
-                   rect.withTrimmedTop(124).withHeight(24).reduced(18, 0),
+                   rect.withTrimmedTop(116).withHeight(24).reduced(18, 0),
                    juce::Justification::centred, true);
 
         g.setColour(Theme::textMuted);
         g.setFont(juce::FontOptions(12.5f));
-        g.drawFittedText(loaded ? "Ready — drop Audio to Quantize on the left to open the timeline" : subtitle,
-                         rect.withTrimmedTop(154).withHeight(44).reduced(24, 0),
+        g.drawFittedText(loaded ? "Ready - drop Audio to Quantize on the left to open the timeline" : subtitle,
+                         rect.withTrimmedTop(144).withHeight(44).reduced(24, 0),
                          juce::Justification::centred, 2);
 
         g.setColour(Theme::textMuted.withAlpha(0.75f));
         g.setFont(juce::FontOptions(11.0f));
         g.drawText(footerHint,
-                   rect.withTrimmedTop(rect.getHeight() - 34).withHeight(20).reduced(16, 0),
+                   rect.withTrimmedTop(rect.getHeight() - 32).withHeight(20).reduced(16, 0),
                    juce::Justification::centred);
     };
 
     const bool dragBoth = fileDragHovering && fileDragFileCount >= 2;
     drawCard(card1,
-             "1 · TARGET",
+             "1 - TARGET",
              "Audio to Quantize",
-             "Drag & drop your guitar, vocal, or instrument track here — or click to browse",
-             "WAV · AIFF · FLAC · MP3 · OGG",
+             "Drag & drop your guitar, vocal, or Edison sample here - or click to browse",
+             "WAV / AIFF / FLAC / MP3 / OGG",
              Theme::accentGold,
              hoveredStartCard == 1,
              fileDragHovering && (!fileDragOverRef || dragBoth),
@@ -229,29 +260,41 @@ void WaveformTimeline::drawStartDropScreen(juce::Graphics& g) const {
              {});
 
     drawCard(card2,
-             "2 · OPTIONAL",
+             "2 - OPTIONAL",
              "Reference Track",
-             "Drop a drum loop or guide track to visually & aurally align against — or skip and use the Click",
-             refSnap ? "Click to replace reference track" : "Optional — you can also add this later",
+             "Drop a drum loop or guide track to align against - or skip and use Click",
+             refSnap ? "Click to replace reference track" : "Optional - you can also add this later",
              Theme::accentViolet,
              hoveredStartCard == 2,
              fileDragHovering && (fileDragOverRef || dragBoth),
              refSnap != nullptr,
              refSnap ? refSnap->name : juce::String());
+
+    // Quick Paste-from-Edison button right underneath the cards
+    auto pasteRect = getStartPasteButtonBounds().toFloat();
+    g.setColour(hoveredStartCard == 4 ? Theme::controlHover : Theme::controlBg);
+    g.fillRoundedRectangle(pasteRect, 6.0f);
+    g.setColour(hoveredStartCard == 4 ? Theme::accentGold : Theme::border);
+    g.drawRoundedRectangle(pasteRect, 6.0f, 1.0f);
+    g.setColour(Theme::textPrimary);
+    g.setFont(juce::FontOptions(12.0f));
+    g.drawText("Paste Audio from Edison / Clipboard (Ctrl+V)", pasteRect.toNearestInt(), juce::Justification::centred);
 }
 
-void WaveformTimeline::paint(juce::Graphics& g) {
-    auto targetSnap = processor.getTargetClipSnapshot();
-    if (targetSnap && targetSnap->versionId != lastTargetVersion) {
-        lastTargetVersion = targetSnap->versionId;
-        viewStartSample = 0.0;
-        viewLengthSamples = static_cast<double>(std::max<int64_t>(44100, getTimelineTotalSamples()));
-        autoFitPending = false;
-    }
+void WaveformTimeline::rebuildStaticLayerCache(const CacheKey& key) {
+    if (key.width <= 0 || key.height <= 0)
+        return;
 
-    // Show clean two-slot start drop screen until target audio is loaded
+    if (staticLayerCache.getWidth() != key.width || staticLayerCache.getHeight() != key.height)
+        staticLayerCache = juce::Image(juce::Image::RGB, key.width, key.height, false);
+
+    juce::Graphics g(staticLayerCache);
+
+    auto targetSnap = processor.getTargetClipSnapshot();
     if (targetSnap == nullptr) {
         drawStartDropScreen(g);
+        lastCacheKey = key;
+        cacheDirty = false;
         return;
     }
 
@@ -266,18 +309,14 @@ void WaveformTimeline::paint(juce::Graphics& g) {
 
     const auto markers = processor.getWarpMarkers();
     const auto visibleCands = processor.getVisibleCandidates();
-    const auto bypass = processor.getAPVTS().getRawParameterValue("bypassWarp")->load() > 0.5f;
-    const auto activeAudio = bypass ? targetSnap : (processor.getWarpedClipSnapshot() ? processor.getWarpedClipSnapshot() : targetSnap);
+    const auto activeAudio = key.bypass ? targetSnap : (processor.getWarpedClipSnapshot() ? processor.getWarpedClipSnapshot() : targetSnap);
     const auto refSnap = processor.getReferenceClipSnapshot();
 
-    // 1. Flex stretch heat tints behind main waveform (blue = lengthened, orange = shortened)
-    if (activeAudio && !bypass)
+    if (activeAudio && !key.bypass)
         drawStretchHeatTints(g, mainArea, markers);
 
-    // 2. Musical grid lines & ruler
     drawGridAndRuler(g, ruler, bodyArea);
 
-    // 3. Reference Track Lane, Ghost Overlay, OR compact optional drop strip
     if (refSnap) {
         if (refDisplayMode == ReferenceDisplayMode::SplitLane && !refArea.isEmpty()) {
             g.setColour(Theme::panelBg.withAlpha(0.65f));
@@ -299,40 +338,36 @@ void WaveformTimeline::paint(juce::Graphics& g) {
                        250, 16, juce::Justification::right);
         }
     } else if (!refHint.isEmpty()) {
-        const bool hintHi = (hoveredStartCard == 3) || (fileDragHovering && fileDragOverRef);
+        const bool hintHi = (hoveredStartCard == 3);
         g.setColour(hintHi ? Theme::accentViolet.withAlpha(0.16f) : Theme::panelBg.withAlpha(0.75f));
         g.fillRect(refHint);
         g.setColour(Theme::border);
         g.drawHorizontalLine(refHint.getBottom() - 1, 0.0f, static_cast<float>(getWidth()));
         g.setColour(hintHi ? Theme::accentViolet : Theme::textMuted);
         g.setFont(juce::FontOptions(11.5f));
-        g.drawText("+ Drop optional Reference Track here (or click to browse)  —  or just use Click",
+        g.drawText("+ Drop optional Reference Track here (or click to browse) - or just use Click",
                    refHint.reduced(12, 0), juce::Justification::centredLeft);
 
         g.setColour(Theme::textMuted.withAlpha(0.7f));
         g.drawText("Hide", refHint.withLeft(refHint.getRight() - 48), juce::Justification::centred);
     }
 
-    // 4. Main Target Waveform
     if (activeAudio) {
         auto waveRect = mainArea.withTrimmedTop(kMarkerHeaderH).reduced(0, 6);
         drawWaveformBuffer(g, activeAudio->buffer, waveRect,
-                           bypass ? Theme::textMuted : Theme::accentCyan, 0.92f);
+                           key.bypass ? Theme::textMuted : Theme::accentCyan, 0.92f);
 
         g.setColour(Theme::textPrimary.withAlpha(0.85f));
         g.setFont(juce::FontOptions(11.5f, juce::Font::bold));
-        g.drawText((bypass ? "ORIGINAL (A/B): " : "") + activeAudio->name,
+        g.drawText((key.bypass ? "ORIGINAL (A/B): " : "") + activeAudio->name,
                    mainArea.getX() + 10, mainArea.getY() + kMarkerHeaderH + 4, 300, 16, juce::Justification::left);
 
-        // 5. Detected transient ticks & active draggable Warp Markers
         drawTransientsAndMarkers(g, mainArea, visibleCands, markers);
     }
 
-    // 6. Loop Region highlight on ruler
-    if (processor.isLoopEnabled()) {
-        auto [lStart, lEnd] = processor.getLoopRegion();
-        const float lx1 = static_cast<float>(sampleToX(lStart));
-        const float lx2 = static_cast<float>(sampleToX(lEnd));
+    if (key.loopOn && key.loopEnd > key.loopStart) {
+        const float lx1 = static_cast<float>(sampleToX(key.loopStart));
+        const float lx2 = static_cast<float>(sampleToX(key.loopEnd));
         if (lx2 > lx1) {
             g.setColour(Theme::accentGold.withAlpha(0.28f));
             g.fillRect(lx1, 0.0f, lx2 - lx1, static_cast<float>(kRulerHeight));
@@ -341,34 +376,74 @@ void WaveformTimeline::paint(juce::Graphics& g) {
         }
     }
 
-    // 7. Live Playhead cursor
-    const int64_t ph = processor.getPlayheadSample();
-    const float phX = static_cast<float>(sampleToX(ph));
-    if (phX >= 0.0f && phX <= static_cast<float>(getWidth())) {
-        g.setColour(Theme::accentRed);
-        g.drawLine(phX, 0.0f, phX, static_cast<float>(getHeight()), 1.8f);
-        juce::Path tri;
-        tri.addTriangle(phX - 5.5f, 0.0f, phX + 5.5f, 0.0f, phX, 8.0f);
-        g.fillPath(tri);
+    lastCacheKey = key;
+    cacheDirty = false;
+}
+
+void WaveformTimeline::paint(juce::Graphics& g) {
+    // Auto-fit when a brand-new target clip is loaded
+    if (processor.hasTargetClip()) {
+        if (auto targetSnap = processor.getTargetClipSnapshot(); targetSnap && targetSnap->versionId != lastTargetVersion) {
+            lastTargetVersion = targetSnap->versionId;
+            viewStartSample = 0.0;
+            viewLengthSamples = static_cast<double>(std::max<int64_t>(44100, getTimelineTotalSamples()));
+            autoFitPending = false;
+            cacheDirty = true;
+        }
     }
 
-    // 8. File Drag-and-Drop highlight overlay when timeline is active
+    const auto key = buildCurrentCacheKey();
+    if (cacheDirty || !(key == lastCacheKey) || !staticLayerCache.isValid()) {
+        rebuildStaticLayerCache(key);
+    }
+
+    // 1. Blit pre-rendered static layer in a single GPU/CPU copy (<0.1 ms!)
+    if (staticLayerCache.isValid())
+        g.drawImageAt(staticLayerCache, 0, 0);
+
+    // 2. Live Playhead cursor (only dynamic element during playback!)
+    if (processor.hasTargetClip()) {
+        const int64_t ph = processor.getPlayheadSample();
+        const float phX = static_cast<float>(sampleToX(ph));
+        if (phX >= 0.0f && phX <= static_cast<float>(getWidth())) {
+            g.setColour(Theme::accentRed);
+            g.drawLine(phX, 0.0f, phX, static_cast<float>(getHeight()), 1.8f);
+            juce::Path tri;
+            tri.addTriangle(phX - 5.5f, 0.0f, phX + 5.5f, 0.0f, phX, 8.0f);
+            g.fillPath(tri);
+        }
+    }
+
+    // 3. File Drag-and-Drop highlight overlay
     if (fileDragHovering) {
-        auto topZone = getLocalBounds().withTrimmedTop(kRulerHeight).removeFromTop(std::max(84, getHeight() / 3));
-        auto botZone = getLocalBounds().withTrimmedTop(kRulerHeight + topZone.getHeight());
-        auto dropRect = (fileDragFileCount >= 2) ? getLocalBounds().withTrimmedTop(kRulerHeight)
-                                                 : (fileDragOverRef ? topZone : botZone);
-        const juce::Colour col = (fileDragFileCount >= 2) ? Theme::accentGreen
-                                                          : (fileDragOverRef ? Theme::accentViolet : Theme::accentGold);
-        g.setColour(col.withAlpha(0.18f));
-        g.fillRect(dropRect);
-        g.setColour(col);
-        g.drawRect(dropRect.reduced(2), 2);
-        g.setFont(juce::FontOptions(15.0f, juce::Font::bold));
-        const juce::String msg = (fileDragFileCount >= 2)
-                                     ? "Drop 2 Files: 1st -> Target Audio, 2nd -> Reference Track"
-                                     : (fileDragOverRef ? "Drop as REFERENCE Track" : "Drop to Replace TARGET Audio");
-        g.drawText(msg, dropRect, juce::Justification::centred);
+        if (!processor.hasTargetClip()) {
+            const auto [card1, card2] = getStartDropCardBounds();
+            const bool both = (fileDragFileCount >= 2);
+            auto highlight = [&](juce::Rectangle<int> r, juce::Colour col) {
+                g.setColour(col.withAlpha(0.18f));
+                g.fillRoundedRectangle(r.toFloat(), 12.0f);
+                g.setColour(col);
+                g.drawRoundedRectangle(r.toFloat().reduced(1.0f), 12.0f, 2.5f);
+            };
+            if (both || !fileDragOverRef) highlight(card1, Theme::accentGold);
+            if (both || fileDragOverRef)  highlight(card2, Theme::accentViolet);
+        } else {
+            auto topZone = getLocalBounds().withTrimmedTop(kRulerHeight).removeFromTop(std::max(84, getHeight() / 3));
+            auto botZone = getLocalBounds().withTrimmedTop(kRulerHeight + topZone.getHeight());
+            auto dropRect = (fileDragFileCount >= 2) ? getLocalBounds().withTrimmedTop(kRulerHeight)
+                                                     : (fileDragOverRef ? topZone : botZone);
+            const juce::Colour col = (fileDragFileCount >= 2) ? Theme::accentGreen
+                                                              : (fileDragOverRef ? Theme::accentViolet : Theme::accentGold);
+            g.setColour(col.withAlpha(0.18f));
+            g.fillRect(dropRect);
+            g.setColour(col);
+            g.drawRect(dropRect.reduced(2), 2);
+            g.setFont(juce::FontOptions(15.0f, juce::Font::bold));
+            const juce::String msg = (fileDragFileCount >= 2)
+                                         ? "Drop 2 Files: 1st -> Target Audio, 2nd -> Reference Track"
+                                         : (fileDragOverRef ? "Drop as REFERENCE Track" : "Drop to Replace TARGET Audio");
+            g.drawText(msg, dropRect, juce::Justification::centred);
+        }
     }
 }
 
@@ -462,22 +537,34 @@ void WaveformTimeline::drawWaveformBuffer(juce::Graphics& g,
     g.drawHorizontalLine(area.getCentreY(), static_cast<float>(area.getX()), static_cast<float>(area.getRight()));
 
     const int x0 = area.getX();
-    const int x1 = area.getRight();
-    const double samplesPerPixel = viewLengthSamples / static_cast<double>(std::max(1, getWidth()));
+    const int width = area.getWidth();
+    if (width <= 0)
+        return;
 
-    g.setColour(waveColour.withAlpha(alpha));
+    const double samplesPerPixel = viewLengthSamples / static_cast<double>(std::max(1, getWidth()));
     const float* ch0 = buf.getReadPointer(0);
     const float* ch1 = (numCh > 1) ? buf.getReadPointer(1) : ch0;
 
-    for (int px = x0; px < x1; ++px) {
-        const double sStartD = viewStartSample + static_cast<double>(px - x0) * samplesPerPixel;
+    // Build ONE single closed Path (top envelope + bottom envelope) instead of 1000+ Direct2D line calls!
+    std::vector<float> topY(static_cast<size_t>(width), midY);
+    std::vector<float> botY(static_cast<size_t>(width), midY);
+
+    int firstValid = -1;
+    int lastValid = -1;
+
+    for (int col = 0; col < width; ++col) {
+        const double sStartD = viewStartSample + static_cast<double>(col) * samplesPerPixel;
         const double sEndD   = sStartD + std::max(1.0, samplesPerPixel);
-        const int s0 = std::clamp(static_cast<int>(std::floor(sStartD)), 0, numSamples - 1);
-        const int s1 = std::clamp(static_cast<int>(std::ceil(sEndD)), s0 + 1, numSamples);
         if (sStartD >= numSamples || sEndD <= 0.0)
             continue;
 
-        const int stride = std::max(1, (s1 - s0) / 128);
+        if (firstValid < 0) firstValid = col;
+        lastValid = col;
+
+        const int s0 = std::clamp(static_cast<int>(std::floor(sStartD)), 0, numSamples - 1);
+        const int s1 = std::clamp(static_cast<int>(std::ceil(sEndD)), s0 + 1, numSamples);
+        const int stride = std::max(1, (s1 - s0) / 96);
+
         float minV = 0.0f;
         float maxV = 0.0f;
         for (int i = s0; i < s1; i += stride) {
@@ -486,10 +573,26 @@ void WaveformTimeline::drawWaveformBuffer(juce::Graphics& g,
             if (v > maxV) maxV = v;
         }
 
-        const float yTop = midY - std::clamp(maxV, -1.0f, 1.0f) * halfH;
-        const float yBot = midY - std::clamp(minV, -1.0f, 1.0f) * halfH;
-        g.drawVerticalLine(px, yTop, std::max(yTop + 1.0f, yBot));
+        const float yT = midY - std::clamp(maxV, -1.0f, 1.0f) * halfH;
+        const float yB = midY - std::clamp(minV, -1.0f, 1.0f) * halfH;
+        topY[static_cast<size_t>(col)] = yT;
+        botY[static_cast<size_t>(col)] = std::max(yT + 1.0f, yB);
     }
+
+    if (firstValid < 0 || lastValid < firstValid)
+        return;
+
+    juce::Path p;
+    p.preallocateSpace((lastValid - firstValid + 2) * 6);
+    p.startNewSubPath(static_cast<float>(x0 + firstValid), topY[static_cast<size_t>(firstValid)]);
+    for (int col = firstValid + 1; col <= lastValid; ++col)
+        p.lineTo(static_cast<float>(x0 + col), topY[static_cast<size_t>(col)]);
+    for (int col = lastValid; col >= firstValid; --col)
+        p.lineTo(static_cast<float>(x0 + col), botY[static_cast<size_t>(col)]);
+    p.closeSubPath();
+
+    g.setColour(waveColour.withAlpha(alpha));
+    g.fillPath(p);
 }
 
 void WaveformTimeline::drawStretchHeatTints(juce::Graphics& g,
@@ -633,10 +736,12 @@ int WaveformTimeline::findHitCandidateIdx(float x,
 }
 
 void WaveformTimeline::mouseMove(const juce::MouseEvent& e) {
-    if (processor.getTargetClipSnapshot() == nullptr) {
+    if (!processor.hasTargetClip()) {
         const auto [card1, card2] = getStartDropCardBounds();
+        const auto pasteBtn = getStartPasteButtonBounds();
         const int nextCard = card1.contains(e.getPosition()) ? 1
-                           : (card2.contains(e.getPosition()) ? 2 : 0);
+                           : (card2.contains(e.getPosition()) ? 2
+                           : (pasteBtn.contains(e.getPosition()) ? 4 : 0));
         if (nextCard != hoveredStartCard) {
             hoveredStartCard = nextCard;
             setMouseCursor(nextCard != 0 ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor);
@@ -697,21 +802,23 @@ void WaveformTimeline::mouseDown(const juce::MouseEvent& e) {
     dragAction = DragAction::None;
     draggedMarkerId = -1;
 
-    // Start screen card clicks open file pickers
-    if (processor.getTargetClipSnapshot() == nullptr) {
+    if (!processor.hasTargetClip()) {
         const auto [card1, card2] = getStartDropCardBounds();
+        const auto pasteBtn = getStartPasteButtonBounds();
         if (card1.contains(e.getPosition()) && onRequestLoadTarget)
             onRequestLoadTarget();
         else if (card2.contains(e.getPosition()) && onRequestLoadReference)
             onRequestLoadReference();
+        else if (pasteBtn.contains(e.getPosition()) && onRequestPasteEdison)
+            onRequestPasteEdison();
         return;
     }
 
-    // Slim optional reference drop strip click
     const auto refHint = getRefHintBounds();
     if (!refHint.isEmpty() && refHint.contains(e.getPosition())) {
         if (e.x >= refHint.getRight() - 48) {
             showRefDropHint = false;
+            cacheDirty = true;
             repaint();
         } else if (onRequestLoadReference) {
             onRequestLoadReference();
@@ -813,13 +920,15 @@ void WaveformTimeline::mouseDrag(const juce::MouseEvent& e) {
 }
 
 void WaveformTimeline::mouseUp(const juce::MouseEvent&) {
+    if (dragAction == DragAction::Marker)
+        processor.endMarkerDrag();
     dragAction = DragAction::None;
     draggedMarkerId = -1;
     repaint();
 }
 
 void WaveformTimeline::mouseDoubleClick(const juce::MouseEvent& e) {
-    if (processor.getTargetClipSnapshot() == nullptr || !getMainLaneBounds().contains(e.getPosition()))
+    if (!processor.hasTargetClip() || !getMainLaneBounds().contains(e.getPosition()))
         return;
 
     const auto markers = processor.getWarpMarkers();
@@ -835,7 +944,7 @@ void WaveformTimeline::mouseDoubleClick(const juce::MouseEvent& e) {
 }
 
 void WaveformTimeline::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) {
-    if (processor.getTargetClipSnapshot() == nullptr)
+    if (!processor.hasTargetClip())
         return;
 
     const double total = static_cast<double>(getTimelineTotalSamples());
@@ -892,6 +1001,65 @@ void WaveformTimeline::showContextMenu(juce::Point<int> pos, int64_t clickedWarp
     });
 }
 
+bool WaveformTimeline::isDropTargetReference(juce::Point<int> localPos) const {
+    if (!processor.hasTargetClip())
+        return localPos.x >= getWidth() / 2;
+    return localPos.y < kRulerHeight + std::max(84, getHeight() / 3);
+}
+
+void WaveformTimeline::handleExternalDragHover(bool active, juce::Point<int> localPos, int fileCount) {
+    const bool overRef = isDropTargetReference(localPos);
+    if (fileDragHovering != active || fileDragOverRef != overRef || fileDragFileCount != fileCount) {
+        fileDragHovering = active;
+        fileDragOverRef = overRef;
+        fileDragFileCount = fileCount;
+        repaint();
+    }
+}
+
+void WaveformTimeline::handleExternalFilesDropped(const juce::StringArray& files, juce::Point<int> localPos) {
+    fileDragHovering = false;
+    fileDragFileCount = 0;
+
+    std::vector<juce::File> audioFiles;
+    for (const auto& f : files) {
+        juce::File file(f);
+        const auto ext = file.getFileExtension().toLowerCase();
+        if (ext == ".wav" || ext == ".aif" || ext == ".aiff" || ext == ".flac" || ext == ".mp3" || ext == ".ogg")
+            audioFiles.push_back(file);
+    }
+    if (audioFiles.empty()) {
+        repaint();
+        return;
+    }
+
+    if (audioFiles.size() >= 2) {
+        processor.loadTargetFile(audioFiles[0]);
+        processor.loadReferenceFile(audioFiles[1]);
+    } else if (isDropTargetReference(localPos)) {
+        processor.loadReferenceFile(audioFiles[0]);
+    } else {
+        processor.loadTargetFile(audioFiles[0]);
+    }
+    cacheDirty = true;
+    repaint();
+}
+
+void WaveformTimeline::handleExternalWaveMemoryDropped(const juce::MemoryBlock& wavBytes,
+                                                       const juce::String& name,
+                                                       juce::Point<int> localPos) {
+    fileDragHovering = false;
+    fileDragFileCount = 0;
+
+    if (isDropTargetReference(localPos))
+        processor.loadReferenceFromMemory(wavBytes, name);
+    else
+        processor.loadTargetFromMemory(wavBytes, name);
+
+    cacheDirty = true;
+    repaint();
+}
+
 bool WaveformTimeline::isInterestedInFileDrag(const juce::StringArray& files) {
     for (const auto& f : files) {
         const auto ext = juce::File(f).getFileExtension().toLowerCase();
@@ -902,67 +1070,19 @@ bool WaveformTimeline::isInterestedInFileDrag(const juce::StringArray& files) {
 }
 
 void WaveformTimeline::fileDragEnter(const juce::StringArray& files, int x, int y) {
-    fileDragHovering = true;
-    fileDragFileCount = files.size();
-    if (processor.getTargetClipSnapshot() == nullptr) {
-        fileDragOverRef = (x >= getWidth() / 2);
-    } else {
-        fileDragOverRef = (y < kRulerHeight + std::max(84, getHeight() / 3));
-    }
-    repaint();
+    handleExternalDragHover(true, { x, y }, files.size());
 }
 
 void WaveformTimeline::fileDragMove(const juce::StringArray& files, int x, int y) {
-    fileDragFileCount = files.size();
-    const bool overRef = (processor.getTargetClipSnapshot() == nullptr)
-                             ? (x >= getWidth() / 2)
-                             : (y < kRulerHeight + std::max(84, getHeight() / 3));
-    if (overRef != fileDragOverRef) {
-        fileDragOverRef = overRef;
-        repaint();
-    }
+    handleExternalDragHover(true, { x, y }, files.size());
 }
 
 void WaveformTimeline::fileDragExit(const juce::StringArray&) {
-    fileDragHovering = false;
-    fileDragFileCount = 0;
-    repaint();
+    handleExternalDragHover(false, {}, 0);
 }
 
 void WaveformTimeline::filesDropped(const juce::StringArray& files, int x, int y) {
-    fileDragHovering = false;
-    fileDragFileCount = 0;
-
-    // Collect valid audio files
-    std::vector<juce::File> audioFiles;
-    for (const auto& f : files) {
-        juce::File file(f);
-        const auto ext = file.getFileExtension().toLowerCase();
-        if (ext == ".wav" || ext == ".aif" || ext == ".aiff" || ext == ".flac" || ext == ".mp3" || ext == ".ogg")
-            audioFiles.push_back(file);
-    }
-    if (audioFiles.empty())
-        return;
-
-    // Dropping 2 files at once loads 1st as Audio to Quantize and 2nd as Reference Track!
-    if (audioFiles.size() >= 2) {
-        processor.loadTargetFile(audioFiles[0]);
-        processor.loadReferenceFile(audioFiles[1]);
-        repaint();
-        return;
-    }
-
-    // Single file drop: decide slot based on start cards (left=Target, right=Ref) or timeline lane (top=Ref, bottom=Target)
-    const bool dropAsRef = (processor.getTargetClipSnapshot() == nullptr)
-                               ? (x >= getWidth() / 2)
-                               : (y < kRulerHeight + std::max(84, getHeight() / 3));
-
-    if (dropAsRef)
-        processor.loadReferenceFile(audioFiles[0]);
-    else
-        processor.loadTargetFile(audioFiles[0]);
-
-    repaint();
+    handleExternalFilesDropped(files, { x, y });
 }
 
 } // namespace flexwarp

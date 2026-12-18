@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(FlexWarp VERSION 1.0.0 LANGUAGES C CXX)
+project(FlexWarp VERSION 1.0.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -47,7 +47,7 @@ target_compile_definitions(FlexWarpDSP PUBLIC
 )
 
 if (MSVC)
-    target_compile_options(FlexWarpDSP PRIVATE /O2)
+    target_compile_options(FlexWarpDSP PRIVATE /O2 /utf-8)
 else()
     target_compile_options(FlexWarpDSP PRIVATE -O3)
 endif()
@@ -75,10 +75,16 @@ target_sources(FlexWarp PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.h
     Source/PluginEditor.cpp
+    Source/platform/EdisonDropSupport.h
+    Source/platform/EdisonDropSupport.cpp
     Source/ui/FlexLookAndFeel.h
     Source/ui/WaveformTimeline.h
     Source/ui/WaveformTimeline.cpp
 )
+
+if (MSVC)
+    target_compile_options(FlexWarp PRIVATE /utf-8)
+endif()
 
 target_include_directories(FlexWarp PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Source

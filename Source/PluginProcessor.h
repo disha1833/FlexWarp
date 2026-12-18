@@ -7,6 +7,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -42,12 +43,15 @@ public:
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+
+    // Report infinite tail (Vst::kInfiniteTail) so FL Studio Smart Disable never suspends
+    // internal clip/click playback when the mixer track input is silent.
+    double getTailLengthSeconds() const override { return std::numeric_limits<double>::infinity(); }
 
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
-    void setCurrentProgram(int) override {}
     const juce::String getProgramName(int) override { return "Default"; }
+    void setCurrentProgram(int) override {}
     void changeProgramName(int, const juce::String&) override {}
 
     void getStateInformation(juce::MemoryBlock& destData) override;
@@ -60,6 +64,8 @@ public:
     // Audio clip & Reference track API (call from UI thread)
     bool loadTargetFile(const juce::File& file);
     bool loadReferenceFile(const juce::File& file);
+    bool loadTargetFromMemory(const juce::MemoryBlock& audioBytes, const juce::String& displayName);
+    bool loadReferenceFromMemory(const juce::MemoryBlock& audioBytes, const juce::String& displayName);
     void clearReferenceTrack();
 
     void startRecording(bool alsoRecordSidechainRef);
@@ -76,7 +82,10 @@ public:
     std::pair<int64_t, int64_t> getLoopRegion() const;
     void setFollowHostTransport(bool follow) noexcept { followHost.store(follow, std::memory_order_relaxed); }
     bool isFollowingHostTransport() const noexcept { return followHost.load(std::memory_order_relaxed); }
-    bool isPlaying() const noexcept { return internalPlaying.load(std::memory_order_relaxed) || hostPlaying.load(std::memory_order_relaxed); }
+    bool isPlaying() const noexcept {
+        return internalPlaying.load(std::memory_order_relaxed)
+            || (followHost.load(std::memory_order_relaxed) && hostPlaying.load(std::memory_order_relaxed));
+    }
     int64_t getPlayheadSample() const noexcept { return playheadSample.load(std::memory_order_relaxed); }
 
     // BPM & Grid helpers
@@ -96,6 +105,7 @@ public:
     int64_t addOrPromoteMarkerAtSource(int64_t sourceSample);
     void beginMarkerDrag();
     void moveMarkerTarget(int64_t markerId, int64_t newTargetSample);
+    void endMarkerDrag();
     void removeMarker(int64_t markerId);
     void quantizeMarker(int64_t markerId);
     void quantizeAllVisibleTransients();
@@ -104,42 +114,62 @@ public:
 
     void undo();
     void redo();
-    bool canUndo() const;
-    bool canRedo() const;
+    bool canUndo() const noexcept { return canUndoAtomic.load(std::memory_order_relaxed); }
+    bool canRedo() const noexcept { return canRedoAtomic.load(std::memory_order_relaxed); }
 
     // Reference & Target snapshots for UI rendering
     std::shared_ptr<const ImmutableAudioClip> getTargetClipSnapshot() const;
     std::shared_ptr<const ImmutableAudioClip> getWarpedClipSnapshot() const;
     std::shared_ptr<const ImmutableAudioClip> getReferenceClipSnapshot() const;
+    bool hasTargetClip() const noexcept { return hasTargetAtomic.load(std::memory_order_relaxed); }
+    bool hasReferenceClip() const noexcept { return hasRefAtomic.load(std::memory_order_relaxed); }
 
     // Export / Drag-to-DAW
     bool exportQuantizedWav(const juce::File& targetFile) const;
     juce::File prepareDragToDawWav() const;
 
-    // Live diagnostics for UI status bar
+    // Lock-free telemetry for UI status bar (never acquires mutexes at 30fps!)
     float getCpuLoadPercent() const noexcept { return cpuLoadPercent.load(std::memory_order_relaxed); }
+    int getVisibleCandidateCountFast() const noexcept { return cachedVisibleCount.load(std::memory_order_relaxed); }
+    int getWarpMarkerCountFast() const noexcept { return cachedMarkerCount.load(std::memory_order_relaxed); }
     AsymmetricWarpEngine::RenderStats getLastRenderStats() const;
     bool isBackgroundBusy() const noexcept { return workerBusy.load(std::memory_order_relaxed); }
     uint64_t getUiChangeCounter() const noexcept { return uiChangeCounter.load(std::memory_order_relaxed); }
     double getCurrentSampleRateSafe() const noexcept { return currentSampleRate.load(std::memory_order_relaxed); }
 
 private:
-    void run() override; // Background analysis & segment rendering worker
+    struct RetiredClip {
+        std::shared_ptr<const ImmutableAudioClip> clip;
+        double retiredAtMs = 0.0;
+    };
+
+    void run() override; // Low-priority background analysis & segment rendering worker
     void parameterChanged(const juce::String& parameterID, float newValue) override;
 
-    std::shared_ptr<ImmutableAudioClip> readAndResampleFile(const juce::File& file, uint64_t verId) const;
+    std::shared_ptr<ImmutableAudioClip> readAndResampleFromReader(std::unique_ptr<juce::AudioFormatReader> reader,
+                                                                  const juce::String& name,
+                                                                  const juce::String& filePath,
+                                                                  uint64_t verId) const;
+    void installTargetClip(std::shared_ptr<ImmutableAudioClip> clip);
+    void installReferenceClip(std::shared_ptr<ImmutableAudioClip> clip);
+    void retireOldClipLocked(std::shared_ptr<const ImmutableAudioClip> oldClip);
+    void sweepRetiredClips();
+
     void pushUndoSnapshotLocked();
-    void scheduleAnalyzeAndRender(bool needsReanalysis);
+    void updateAtomicCountsLocked();
+    void scheduleAnalyzeAndRender(bool needsReanalysis, double delayMs = 0.0);
     void flushRecordingFifos();
 
     juce::AudioProcessorValueTreeState apvts;
     mutable juce::AudioFormatManager formatManager;
 
-    // Audio thread snapshots protected by lightweight SpinLock (pointer copy only)
+    // Audio thread snapshots protected by lightweight SpinLock (pointer copy only;
+    // old clips are kept alive in retiredClips so the audio thread NEVER runs free())
     mutable juce::SpinLock clipSwapLock;
     std::shared_ptr<const ImmutableAudioClip> targetClip;
     std::shared_ptr<const ImmutableAudioClip> warpedClip;
     std::shared_ptr<const ImmutableAudioClip> referenceClip;
+    std::vector<RetiredClip> retiredClips;
 
     // Mutable state for editor & background worker
     mutable std::mutex stateMutex;
@@ -155,11 +185,20 @@ private:
     AsymmetricWarpEngine warpEngine;
     std::atomic<bool> pendingAnalysis { false };
     std::atomic<bool> pendingRender { false };
+    std::atomic<double> renderNotBeforeMs { 0.0 };
     std::atomic<bool> workerBusy { false };
     std::atomic<uint64_t> clipVersionCounter { 1 };
     std::atomic<uint64_t> uiChangeCounter { 1 };
 
-    // Transport, BPM & Metronome
+    // Fast lock-free UI status atomics
+    std::atomic<bool> hasTargetAtomic { false };
+    std::atomic<bool> hasRefAtomic { false };
+    std::atomic<bool> canUndoAtomic { false };
+    std::atomic<bool> canRedoAtomic { false };
+    std::atomic<int> cachedVisibleCount { 0 };
+    std::atomic<int> cachedMarkerCount { 0 };
+
+    // Transport, BPM, Metronome & Anti-Click smoothing
     MetronomeClick metronome;
     std::atomic<double> currentSampleRate { 44100.0 };
     std::atomic<double> lastHostBpm { 120.0 };
@@ -167,11 +206,20 @@ private:
     std::atomic<int64_t> playheadSample { 0 };
     std::atomic<bool> internalPlaying { false };
     std::atomic<bool> hostPlaying { false };
-    std::atomic<bool> followHost { true };
+    std::atomic<bool> followHost { false }; // Opt-in so FlexWarp's Play never fights FL's Playlist cursor!
     std::atomic<bool> loopEnabled { false };
     std::atomic<int64_t> loopStartSample { 0 };
     std::atomic<int64_t> loopEndSample { 0 };
     std::atomic<float> cpuLoadPercent { 0.0f };
+
+    // Audio-thread-only anti-click state
+    float smoothPlayGain = 0.0f;
+    uint64_t lastRenderedVersion = 0;
+    float lastOutSample[2] = { 0.0f, 0.0f };
+    int swapSmoothRemaining = 0;
+    int swapSmoothTotal = 1;
+    float swapStartSample[2] = { 0.0f, 0.0f };
+    uint32_t keepAliveTick = 0;
 
     // Lock-free recording FIFOs (audio thread writes, background thread drains)
     static constexpr int kRecordFifoCapacity = 65536;
