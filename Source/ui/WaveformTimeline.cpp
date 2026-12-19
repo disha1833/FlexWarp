@@ -156,8 +156,10 @@ WaveformTimeline::CacheKey WaveformTimeline::buildCurrentCacheKey() const {
     k.refMode = static_cast<int>(refDisplayMode);
     k.bypass = processor.getAPVTS().getRawParameterValue("bypassWarp")->load() > 0.5f;
     k.bpmQ = static_cast<int>(std::llround(q.bpm * 100.0));
+    k.timeSig = static_cast<int>(q.timeSig);
     k.grid = static_cast<int>(q.grid);
     k.swingQ = static_cast<int>(std::llround(q.swing * 1000.0f));
+    k.sensQ = static_cast<int>(std::llround(processor.getAPVTS().getRawParameterValue("sensitivity")->load() * 1000.0f));
     k.beat1 = q.beatOneOffsetSample;
     k.showRefHint = showRefDropHint;
     k.loopOn = processor.isLoopEnabled();
@@ -460,9 +462,12 @@ void WaveformTimeline::drawGridAndRuler(juce::Graphics& g,
     if (sr <= 0.0 || q.bpm <= 0.0)
         return;
 
-    const double samplesPerBeat = (60.0 / q.bpm) * sr;
-    const double beatsPerStep = getBeatsPerGridDivision(q.grid);
-    const double samplesPerStep = samplesPerBeat * beatsPerStep;
+    const auto ts = getTimeSigSpec(q.timeSig);
+    const int beatsPerBar = std::max(1, ts.numerator);
+    const double samplesPerQuarter = (60.0 / q.bpm) * sr;
+    const double samplesPerBeat = samplesPerQuarter * ts.beatUnitInQuarters;
+    const double quartersPerStep = getBeatsPerGridDivision(q.grid);
+    const double samplesPerStep = samplesPerQuarter * quartersPerStep;
     const double pxPerStep = (samplesPerStep / std::max(1.0, viewLengthSamples)) * static_cast<double>(getWidth());
     const double pxPerBeat = (samplesPerBeat / std::max(1.0, viewLengthSamples)) * static_cast<double>(getWidth());
 
@@ -480,33 +485,39 @@ void WaveformTimeline::drawGridAndRuler(juce::Graphics& g,
         }
     }
 
-    const int beatStride = (pxPerBeat < 14.0) ? 4 : 1;
+    const int beatStride = (pxPerBeat < 14.0) ? beatsPerBar : 1;
     const int64_t firstBeat = static_cast<int64_t>(std::floor((viewStartSample - static_cast<double>(q.beatOneOffsetSample)) / samplesPerBeat));
     const int64_t lastBeat  = static_cast<int64_t>(std::ceil((viewStartSample + viewLengthSamples - static_cast<double>(q.beatOneOffsetSample)) / samplesPerBeat));
 
     g.setFont(juce::FontOptions(11.0f));
     for (int64_t b = firstBeat; b <= lastBeat; ++b) {
-        const bool isBar = (((b % 4) + 4) % 4) == 0;
+        const int beatZeroIdx = static_cast<int>(((b % beatsPerBar) + beatsPerBar) % beatsPerBar);
+        const bool isBar = (beatZeroIdx == 0);
         if (!isBar && beatStride > 1)
             continue;
+
+        const bool isSecondaryAccent = !isBar && ts.beatUnitInQuarters < 0.75
+                                    && (beatsPerBar == 6 || beatsPerBar == 12)
+                                    && (beatZeroIdx % 3 == 0);
 
         const int64_t samplePos = q.beatOneOffsetSample + static_cast<int64_t>(std::llround(static_cast<double>(b) * samplesPerBeat));
         const float x = static_cast<float>(sampleToX(samplePos));
         const int xi = static_cast<int>(std::lround(x));
 
-        g.setColour(isBar ? Theme::border.brighter(0.28f) : Theme::border.withAlpha(0.55f));
+        g.setColour(isBar ? Theme::border.brighter(0.32f)
+                          : (isSecondaryAccent ? Theme::border.brighter(0.12f) : Theme::border.withAlpha(0.55f)));
         g.drawVerticalLine(xi, static_cast<float>(body.getY()), static_cast<float>(body.getBottom()));
 
         g.setColour(isBar ? Theme::textPrimary : Theme::textMuted);
         g.drawVerticalLine(xi, static_cast<float>(isBar ? ruler.getY() + 4 : ruler.getY() + 15), static_cast<float>(ruler.getBottom()));
 
         if (isBar) {
-            const int64_t barNum = (b >= 0 ? b / 4 : (b - 3) / 4) + 1;
+            const int64_t barNum = (b >= 0 ? b / beatsPerBar : (b - (beatsPerBar - 1)) / beatsPerBar) + 1;
             g.drawText(juce::String(barNum), xi + 4, ruler.getY() + 4, 42, 16, juce::Justification::left);
-        } else if (pxPerBeat >= 38.0) {
-            const int beatInBar = static_cast<int>(((b % 4) + 4) % 4) + 1;
-            g.setColour(Theme::textMuted.withAlpha(0.75f));
-            g.drawText("." + juce::String(beatInBar), xi + 3, ruler.getY() + 11, 24, 14, juce::Justification::left);
+        } else if (pxPerBeat >= 32.0) {
+            const int beatInBar = beatZeroIdx + 1;
+            g.setColour(Theme::textMuted.withAlpha(isSecondaryAccent ? 0.90f : 0.72f));
+            g.drawText("." + juce::String(beatInBar), xi + 3, ruler.getY() + 11, 26, 14, juce::Justification::left);
         }
     }
 
@@ -656,14 +667,14 @@ void WaveformTimeline::drawTransientsAndMarkers(juce::Graphics& g,
             continue;
 
         const bool isHovered = (static_cast<int>(i) == hoveredCandidateIdx);
-        const float alpha = isHovered ? 0.95f : (0.24f + 0.45f * c.confidence);
+        const float alpha = isHovered ? 0.98f : (0.34f + 0.52f * c.confidence);
 
-        g.setColour((isHovered ? Theme::accentGold : Theme::textMuted).withAlpha(alpha));
+        g.setColour((isHovered ? Theme::accentGold : Theme::textPrimary).withAlpha(alpha));
         g.drawVerticalLine(static_cast<int>(std::lround(x)),
                            static_cast<float>(headerRect.getBottom()),
                            static_cast<float>(mainArea.getBottom()));
 
-        const float r = isHovered ? 4.5f : 3.0f;
+        const float r = isHovered ? 4.8f : 3.5f;
         const float cy = static_cast<float>(headerRect.getCentreY());
         juce::Path diamond;
         diamond.startNewSubPath(x, cy - r);
@@ -671,6 +682,7 @@ void WaveformTimeline::drawTransientsAndMarkers(juce::Graphics& g,
         diamond.lineTo(x, cy + r);
         diamond.lineTo(x - r, cy);
         diamond.closeSubPath();
+        g.setColour((isHovered ? Theme::accentGold : Theme::accentGold.withAlpha(0.55f + 0.40f * c.confidence)));
         g.fillPath(diamond);
     }
 

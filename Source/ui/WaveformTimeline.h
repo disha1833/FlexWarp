@@ -76,8 +76,10 @@ private:
         int refMode = 0;
         bool bypass = false;
         int bpmQ = 0;
+        int timeSig = 0;
         int grid = 0;
         int swingQ = 0;
+        int sensQ = 0;
         int64_t beat1 = 0;
         bool showRefHint = true;
         bool loopOn = false;
@@ -91,7 +93,8 @@ private:
             return width == o.width && height == o.height && uiCounter == o.uiCounter &&
                    viewStartQ == o.viewStartQ && viewLenQ == o.viewLenQ &&
                    refMode == o.refMode && bypass == o.bypass &&
-                   bpmQ == o.bpmQ && grid == o.grid && swingQ == o.swingQ &&
+                   bpmQ == o.bpmQ && timeSig == o.timeSig && grid == o.grid &&
+                   swingQ == o.swingQ && sensQ == o.sensQ &&
                    beat1 == o.beat1 && showRefHint == o.showRefHint &&
                    loopOn == o.loopOn && loopStart == o.loopStart && loopEnd == o.loopEnd &&
                    activeHoverMarker == o.activeHoverMarker && activeHoverCand == o.activeHoverCand &&

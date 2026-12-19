@@ -111,7 +111,8 @@ void normalizeByPercentile(std::vector<float>& v, float percentile = 0.96f) {
 
 TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBuffer<float>& buffer,
                                                              double sampleRate,
-                                                             DetectionMode mode) const {
+                                                             DetectionMode mode,
+                                                             bool detectTempo) const {
     AnalysisResult result;
     result.hopSize = kHopSize;
 
@@ -371,8 +372,8 @@ TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBu
     std::vector<float> medianScratch;
     medianScratch.reserve(static_cast<size_t>(preAvgFrames + postAvgFrames + 1));
 
-    const float rmsGate = 0.004f; // ~ -48 dB relative to clip peak
-    const float minDelta = 0.055f;
+    const float rmsGate = 0.002f;  // ~ -54 dB relative to clip peak
+    const float minDelta = 0.022f; // Capture softer ghost/fingerpick notes so Sensitivity slider has wide range
 
     int lastPeakFrame = -minSpacing;
     for (int t = 2; t + 2 < numFrames; ++t) {
@@ -423,7 +424,6 @@ TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBu
             continue;
 
         if (t - lastPeakFrame < minSpacing) {
-            // Keep the stronger peak if two collide within minSpacing
             if (!rawPeaks.empty() && prominence > rawPeaks.back().prominence) {
                 rawPeaks.back() = { t, prominence };
                 lastPeakFrame = t;
@@ -433,6 +433,10 @@ TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBu
 
         rawPeaks.push_back({ t, prominence });
         lastPeakFrame = t;
+    }
+
+    if (detectTempo) {
+        result.estimatedBpm = estimateTempoBpm(odfSmooth, sampleRate, kHopSize, &result.tempoConfidence);
     }
 
     if (rawPeaks.empty())
@@ -451,14 +455,16 @@ TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBu
         fineEnv[static_cast<size_t>(e)] = static_cast<float>(std::sqrt(sq / static_cast<double>(std::max(1, s1 - s0))));
     }
 
-    // Confidence scaling based on 95th percentile prominence (so Sensitivity feels consistent)
-    std::vector<float> proms;
-    proms.reserve(rawPeaks.size());
+    // Spread confidence smoothly across [0.05 .. 1.0] using prominence + rank blend so the
+    // Sensitivity slider visibly reveals/hides markers across its full travel on every recording!
+    std::vector<float> sortedProms;
+    sortedProms.reserve(rawPeaks.size());
     for (const auto& p : rawPeaks)
-        proms.push_back(p.prominence);
-    const size_t pIdx = std::min(proms.size() - 1, static_cast<size_t>(0.95f * static_cast<float>(proms.size())));
-    std::nth_element(proms.begin(), proms.begin() + static_cast<std::ptrdiff_t>(pIdx), proms.end());
-    const float maxProm = std::max(proms[pIdx], 0.25f);
+        sortedProms.push_back(p.prominence);
+    std::sort(sortedProms.begin(), sortedProms.end());
+
+    const size_t pIdx = std::min(sortedProms.size() - 1, static_cast<size_t>(0.96f * static_cast<float>(sortedProms.size())));
+    const float maxProm = std::max(sortedProms[pIdx], 0.18f);
 
     const int backtrackEnvSteps = std::max(3, static_cast<int>(std::llround(0.025 * sampleRate / kEnvStep)));
     const int64_t minAttackSamples = static_cast<int64_t>(std::llround(0.012 * sampleRate));
@@ -467,11 +473,9 @@ TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBu
     result.candidates.reserve(rawPeaks.size());
 
     for (const auto& pk : rawPeaks) {
-        // Center of STFT frame `pk.frame`
         const int64_t frameCenterSample = static_cast<int64_t>(pk.frame) * kHopSize + kFftSize / 2;
         const int peakEnvIdx = std::clamp(static_cast<int>(frameCenterSample / kEnvStep), 0, numEnv - 1);
 
-        // Locate local energy crest near the STFT peak (+-15 ms)
         const int crestSearchRad = std::max(2, static_cast<int>(std::llround(0.015 * sampleRate / kEnvStep)));
         int crestIdx = peakEnvIdx;
         float crestVal = fineEnv[static_cast<size_t>(peakEnvIdx)];
@@ -482,14 +486,12 @@ TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBu
             }
         }
 
-        // Backtrack from energy crest to the foot of the rising edge (true pluck start)
         int startIdx = crestIdx;
         float floorVal = crestVal;
         const int backLimit = std::max(0, crestIdx - backtrackEnvSteps);
         for (int j = crestIdx - 1; j >= backLimit; --j) {
-            if (fineEnv[static_cast<size_t>(j)] < floorVal) {
+            if (fineEnv[static_cast<size_t>(j)] < floorVal)
                 floorVal = fineEnv[static_cast<size_t>(j)];
-            }
         }
         const float riseThresh = floorVal + 0.16f * (crestVal - floorVal);
         for (int j = crestIdx; j >= backLimit; --j) {
@@ -499,7 +501,6 @@ TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBu
             }
             if (j > backLimit && fineEnv[static_cast<size_t>(j - 1)] > fineEnv[static_cast<size_t>(j)] * 1.05f
                 && fineEnv[static_cast<size_t>(j)] < crestVal * 0.65f) {
-                // Hit a local valley (e.g., previous ringing guitar string decaying right before the new pluck!)
                 startIdx = j;
                 break;
             }
@@ -507,7 +508,6 @@ TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBu
 
         const int64_t onsetSample = std::clamp<int64_t>(static_cast<int64_t>(startIdx) * kEnvStep, 0, numSamples - 1);
 
-        // Estimate end of attack transient: where NINOS2 sparsity settles back down after peak (12..42 ms)
         int attackEndFrame = pk.frame + 1;
         const float peakNinos = ninosRaw[static_cast<size_t>(pk.frame)];
         const int maxAttackFrames = std::max(2, static_cast<int>(std::llround(0.042 * sampleRate / kHopSize)));
@@ -520,9 +520,14 @@ TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBu
         attackEndSample = std::clamp(attackEndSample, onsetSample + minAttackSamples,
                                      std::min<int64_t>(numSamples, onsetSample + maxAttackSamples));
 
-        // Normalized confidence in [0.0, 1.0]
+        // Linear prominence + percentile rank blend -> smooth, intuitive Sensitivity response
         const float normProm = std::clamp(pk.prominence / maxProm, 0.0f, 1.0f);
-        const float confidence = std::clamp(std::sqrt(normProm), 0.05f, 1.0f);
+        const auto lb = std::lower_bound(sortedProms.begin(), sortedProms.end(), pk.prominence);
+        const float rankFrac = (sortedProms.size() > 1)
+                                   ? static_cast<float>(std::distance(sortedProms.begin(), lb)) /
+                                         static_cast<float>(sortedProms.size() - 1)
+                                   : 1.0f;
+        const float confidence = std::clamp(0.70f * normProm + 0.30f * rankFrac, 0.04f, 1.0f);
 
         TransientCandidate cand;
         cand.samplePos = onsetSample;
@@ -532,7 +537,6 @@ TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBu
         result.candidates.push_back(cand);
     }
 
-    // Deduplicate any backtracked candidates that landed too close (< 35 ms)
     const int64_t minSampleGap = static_cast<int64_t>(std::llround(0.035 * sampleRate));
     std::sort(result.candidates.begin(), result.candidates.end(),
               [](const TransientCandidate& a, const TransientCandidate& b) { return a.samplePos < b.samplePos; });
@@ -567,13 +571,12 @@ TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBu
             }
         }
 
-        // Track forward until energy falls -22 dB below note peak (~0.08x)
         const float offsetThresh = notePeak * 0.08f;
         int64_t offsetSamp = limitSamp;
         int belowCount = 0;
         for (int e = notePeakIdx; e < endE; ++e) {
             if (fineEnv[static_cast<size_t>(e)] < offsetThresh) {
-                if (++belowCount >= 6) { // sustained decay ~9 ms
+                if (++belowCount >= 6) {
                     offsetSamp = static_cast<int64_t>(e - 5) * kEnvStep;
                     break;
                 }
@@ -588,12 +591,113 @@ TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBu
     return result;
 }
 
+double TransientDetector::estimateTempoBpm(const std::vector<float>& odf,
+                                           double sampleRate,
+                                           int hopSize,
+                                           float* outConfidence) {
+    if (outConfidence != nullptr)
+        *outConfidence = 0.0f;
+    if (odf.size() < 40 || sampleRate <= 0.0 || hopSize <= 0)
+        return 0.0;
+
+    const double fps = sampleRate / static_cast<double>(hopSize);
+    // Search musical BPM range 60 .. 190 BPM
+    const int minLag = std::max(2, static_cast<int>(std::floor(fps * 60.0 / 190.0)));
+    const int maxLag = std::min(static_cast<int>(odf.size()) / 2 - 1,
+                                static_cast<int>(std::ceil(fps * 60.0 / 60.0)));
+    if (maxLag <= minLag + 4)
+        return 0.0;
+
+    // Mean-centered onset envelope (capped to first ~60 seconds so long files stay < 2 ms)
+    const size_t N = std::min<size_t>(odf.size(), static_cast<size_t>(fps * 60.0));
+    double mean = 0.0;
+    for (size_t i = 0; i < N; ++i)
+        mean += static_cast<double>(odf[i]);
+    mean /= static_cast<double>(N);
+
+    std::vector<double> x(N, 0.0);
+    double energy = 1e-12;
+    for (size_t i = 0; i < N; ++i) {
+        const double v = std::max(0.0, static_cast<double>(odf[i]) - mean * 0.7);
+        x[i] = v;
+        energy += v * v;
+    }
+
+    // Unbiased autocorrelation across [1 .. maxLag*2]
+    const int acfMax = std::min(static_cast<int>(N) - 1, maxLag * 2 + 2);
+    std::vector<double> acf(static_cast<size_t>(acfMax + 1), 0.0);
+    for (int lag = minLag / 2; lag <= acfMax; ++lag) {
+        if (lag <= 0) continue;
+        double sum = 0.0;
+        const size_t limit = N - static_cast<size_t>(lag);
+        for (size_t i = 0; i < limit; ++i)
+            sum += x[i] * x[i + static_cast<size_t>(lag)];
+        acf[static_cast<size_t>(lag)] = sum / (static_cast<double>(limit) * (energy / static_cast<double>(N)));
+    }
+
+    // Comb-reinforced tempo salience with gentle perceptual prior around 115 BPM
+    double bestScore = -1.0;
+    int bestLag = minLag;
+    double scoreSum = 0.0;
+    int scoreCount = 0;
+
+    std::vector<double> scores(static_cast<size_t>(maxLag + 1), 0.0);
+    for (int lag = minLag; lag <= maxLag; ++lag) {
+        const double bpm = 60.0 * fps / static_cast<double>(lag);
+        // Log-Gaussian perceptual prior centered at 115 BPM (avoids half/double octave drift)
+        const double logDist = std::log2(bpm / 115.0);
+        const double prior = std::exp(-0.5 * (logDist / 0.72) * (logDist / 0.72));
+
+        double comb = acf[static_cast<size_t>(lag)];
+        if (lag * 2 <= acfMax)
+            comb += 0.45 * acf[static_cast<size_t>(lag * 2)];
+        if (lag / 2 >= 2)
+            comb += 0.20 * acf[static_cast<size_t>(lag / 2)];
+
+        const double score = comb * (0.55 + 0.45 * prior);
+        scores[static_cast<size_t>(lag)] = score;
+        scoreSum += std::max(0.0, score);
+        ++scoreCount;
+
+        if (score > bestScore) {
+            bestScore = score;
+            bestLag = lag;
+        }
+    }
+
+    // Parabolic sub-frame refinement around bestLag
+    double refinedLag = static_cast<double>(bestLag);
+    if (bestLag > minLag && bestLag < maxLag) {
+        const double y0 = scores[static_cast<size_t>(bestLag - 1)];
+        const double y1 = scores[static_cast<size_t>(bestLag)];
+        const double y2 = scores[static_cast<size_t>(bestLag + 1)];
+        const double denom = (y0 - 2.0 * y1 + y2);
+        if (std::abs(denom) > 1e-9) {
+            const double delta = std::clamp(0.5 * (y0 - y2) / denom, -0.5, 0.5);
+            refinedLag += delta;
+        }
+    }
+
+    const double rawBpm = 60.0 * fps / std::max(1.0, refinedLag);
+    // Round cleanly to 0.5 BPM for musician-friendly readout
+    const double roundedBpm = std::round(rawBpm * 2.0) * 0.5;
+
+    if (outConfidence != nullptr && scoreCount > 0) {
+        const double avgScore = std::max(1e-6, scoreSum / static_cast<double>(scoreCount));
+        *outConfidence = static_cast<float>(std::clamp((bestScore / avgScore - 1.0) / 3.0, 0.0, 1.0));
+    }
+
+    return std::clamp(roundedBpm, 60.0, 190.0);
+}
+
 std::vector<TransientCandidate> TransientDetector::filterBySensitivity(
     const std::vector<TransientCandidate>& allCandidates,
     float sensitivity) {
     const float clamped = std::clamp(sensitivity, 0.0f, 1.0f);
-    // Sensitivity 1.0 => threshold 0.05 (all candidates); Sensitivity 0.0 => threshold 0.92 (only strongest)
-    const float confThreshold = 0.92f - clamped * 0.87f;
+    // Sensitivity 0.0 -> threshold 0.96 (only strongest downbeats)
+    // Sensitivity 0.55 -> threshold 0.44 (clean musical attacks)
+    // Sensitivity 1.0 -> threshold 0.02 (all subtle fingerpicks & ghost notes)
+    const float confThreshold = 0.96f - clamped * 0.94f;
 
     std::vector<TransientCandidate> filtered;
     filtered.reserve(allCandidates.size());

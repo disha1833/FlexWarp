@@ -45,32 +45,32 @@ jobs:
       - name: Create Portable VST3 Zip
         shell: pwsh
         run: |
-          Compress-Archive -Path build\FlexWarp_artefacts\Release\VST3\FlexWarp.vst3 -DestinationPath dist\FlexWarp-1.0.1-Windows-VST3.zip -Force
+          Compress-Archive -Path build\FlexWarp_artefacts\Release\VST3\FlexWarp.vst3 -DestinationPath dist\FlexWarp-1.0.2-Windows-VST3.zip -Force
 
       - name: Upload Windows Installer Artifact
         uses: actions/upload-artifact@v4
         with:
           name: FlexWarp-Windows-Installer
           path: |
-            dist/FlexWarp-1.0.1-Windows-Setup.exe
-            dist/FlexWarp-1.0.1-Windows-VST3.zip
+            dist/FlexWarp-1.0.2-Windows-Setup.exe
+            dist/FlexWarp-1.0.2-Windows-VST3.zip
 
       - name: Publish Latest Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.1
-          name: FlexWarp v1.0.1 (Windows VST3 Installer)
+          tag_name: v1.0.2
+          name: FlexWarp v1.0.2 (Windows VST3 Installer)
           body: |
-            ### What's New in v1.0.1
-            - **FL Studio Edison Support**: Direct drag-and-drop from Edison (custom Windows OLE DropTarget supporting delayed rendering & `DROPEFFECT_MOVE`/`COPY` + `CF_WAVE`), plus **Ctrl+V / Paste Edison** from clipboard!
-            - **Smooth Uninterrupted Playback**: Reports infinite tail (`kInfiniteTail`) + silent-rest keep-alive so FL Studio Smart Disable never stops playback mid-clip; independent Play button no longer fights FL's Playlist cursor (opt-in `Sync Play` available in `More`).
-            - **Zero Cracks & 100x Faster UI**: Cached bitmap waveform layer with single-Path rendering, off-thread buffer retirement (zero frees on the audio thread), smooth crossfades on Play/Stop/marker edits, soft headroom limiter, and debounced marker dragging.
-            - **Clean Text Rendering**: Compiled with `/utf-8` + pure ASCII UI strings (no garbled boxes/accents).
+            ### What's New in v1.0.2
+            - **FL Studio VST3 Playback Fixed**: Added a lightweight Message-Thread VST3 host keep-alive pulse while Play or Rec is active so FL Studio's Fruity Wrapper Smart Disable never stalls playback mid-clip (no more needing to wiggle a slider to keep playing, and 0% idle overhead when stopped).
+            - **Responsive Sensitivity Slider**: Replaced compressed confidence scaling with a smooth prominence + rank curve, lowered the quiet-note candidate floor, and added live percentage readout (`Sens XX%`) + brighter transient ticks & instant cache invalidation so dragging Sensitivity visibly reveals/hides markers across its full travel.
+            - **Grid & Click Time Signature**: Added a time signature selector (`4/4`, `3/4`, `6/8`, `2/4`, `5/4`, `7/8`, `12/8`) that updates bar/beat lines on the ruler and accent patterns on the built-in Click (including compound accents for `6/8` and `12/8`).
+            - **Toggleable Advisory Tempo Detector**: Added a switchable `Detect BPM` button that estimates the loaded track's tempo (`Est: XX.X`) for reference only — it never auto-applies to your grid (optional one-click copy to Manual BPM if you want).
 
             ### Quick Install (Windows 64-bit / FL Studio)
-            1. Download and run **`FlexWarp-1.0.1-Windows-Setup.exe`** (installs `FlexWarp.vst3` directly to `C:\Program Files\Common Files\VST3\FlexWarp.vst3` + optional Standalone app).
-            2. In **FL Studio**: open **Options -> Manage Plugins -> Find installed plugins** and add **FlexWarp** to any mixer track!
+            1. Download and run **`FlexWarp-1.0.2-Windows-Setup.exe`** (installs `FlexWarp.vst3` directly to `C:\Program Files\Common Files\VST3\FlexWarp.vst3` + optional Standalone app).
+            2. In **FL Studio**: open **Options -> Manage Plugins -> Find installed plugins** and reload **FlexWarp** on your mixer track!
           files: |
-            dist/FlexWarp-1.0.1-Windows-Setup.exe
-            dist/FlexWarp-1.0.1-Windows-VST3.zip
+            dist/FlexWarp-1.0.2-Windows-Setup.exe
+            dist/FlexWarp-1.0.2-Windows-VST3.zip
           make_latest: true

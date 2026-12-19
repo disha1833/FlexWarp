@@ -292,6 +292,104 @@ bool testQuantizeGridMath() {
     return true;
 }
 
+bool testTempoDetectionAndSensitivityRange() {
+    std::cout << "[Test 5] Advisory Tempo Estimation & Sensitivity Slider Spread... ";
+
+    // 120 BPM phrase (0.50s beats) with mixed strong accents and softer ghost plucks
+    std::vector<double> onsets;
+    std::vector<double> freqs;
+    std::vector<float>  gains;
+    const double baseFreqs[4] = { 110.0, 164.81, 220.0, 329.63 };
+    for (int i = 0; i < 12; ++i) {
+        onsets.push_back(0.25 + 0.50 * static_cast<double>(i));
+        freqs.push_back(baseFreqs[i % 4]);
+        // Alternate strong downbeats (0.95) and much softer inner plucks (0.28..0.65)
+        gains.push_back((i % 4 == 0) ? 0.95f : ((i % 2 == 0) ? 0.62f : 0.28f));
+    }
+
+    auto phrase = synthesizeFingerstyleGuitar(onsets, freqs, gains, 6.8);
+
+    TransientDetector detector;
+    auto resOn  = detector.analyze(phrase, kSr, DetectionMode::GuitarPolyphonic, true);
+    auto resOff = detector.analyze(phrase, kSr, DetectionMode::GuitarPolyphonic, false);
+
+    // Tempo detector must be switchable OFF (returns 0.0) and accurate when ON (~120 BPM)
+    if (resOff.estimatedBpm != 0.0) {
+        std::cerr << "  FAIL: Expected 0.0 BPM when detectTempo=false, got " << resOff.estimatedBpm << "\n";
+        return false;
+    }
+    const double bpmErr = std::abs(resOn.estimatedBpm - 120.0);
+    if (bpmErr > 4.0) {
+        std::cerr << "  FAIL: Expected ~120 BPM, got " << resOn.estimatedBpm << "\n";
+        return false;
+    }
+
+    // Sensitivity filtering must respond smoothly and monotonically across 0.10 -> 0.55 -> 0.95
+    const auto lowSens  = TransientDetector::filterBySensitivity(resOn.candidates, 0.10f);
+    const auto midSens  = TransientDetector::filterBySensitivity(resOn.candidates, 0.55f);
+    const auto highSens = TransientDetector::filterBySensitivity(resOn.candidates, 0.95f);
+
+    std::cout << "OK (est = " << resOn.estimatedBpm << " BPM, sens 10%/55%/95% -> "
+              << lowSens.size() << "/" << midSens.size() << "/" << highSens.size() << " transients)\n";
+
+    if (!(lowSens.size() < midSens.size() && midSens.size() <= highSens.size() && lowSens.size() < highSens.size())) {
+        std::cerr << "  FAIL: Sensitivity slider did not smoothly vary transient count!\n";
+        return false;
+    }
+    return true;
+}
+
+bool testTimeSignatureClicks() {
+    std::cout << "[Test 6] Time Signature Metronome Click (3/4 & 6/8)... ";
+
+    auto collectClicks = [](TimeSignature ts, double bpm, double durationSec) {
+        MetronomeClick click;
+        click.prepare(kSr);
+        const auto spec = getTimeSigSpec(ts);
+        const int total = static_cast<int>(kSr * durationSec);
+        std::vector<std::pair<int, float>> hits;
+        int cooldown = 0;
+        for (int i = 0; i < total; ++i) {
+            const float s = click.processSample(i, bpm, 0, spec.numerator, true, 1.0f, spec.beatUnitInQuarters);
+            if (cooldown > 0) {
+                --cooldown;
+            } else if (std::abs(s) > 0.05f) {
+                float pk = std::abs(s);
+                for (int k = 1; k < 100 && (i + k) < total; ++k)
+                    pk = std::max(pk, std::abs(click.processSample(i + k, bpm, 0, spec.numerator, true, 1.0f, spec.beatUnitInQuarters)));
+                hits.push_back({ i, pk });
+                i += 99;
+                cooldown = 3000;
+            }
+        }
+        return hits;
+    };
+
+    // 3/4 at 120 BPM (0.5s/beat): downbeats on hit 0 and hit 3
+    const auto hits34 = collectClicks(TimeSignature::ThreeFour, 120.0, 2.1);
+    if (hits34.size() < 4 || !(hits34[0].second > hits34[1].second * 1.25f && hits34[3].second > hits34[1].second * 1.25f)) {
+        std::cerr << "  FAIL: 3/4 downbeat accent check failed (hits=" << hits34.size() << ")\n";
+        return false;
+    }
+
+    // 6/8 at 120 BPM (0.25s per eighth-note beat): beat 0 = downbeat, beat 3 = secondary accent, beat 6 = downbeat
+    const auto hits68 = collectClicks(TimeSignature::SixEight, 120.0, 1.85);
+    if (hits68.size() < 7) {
+        std::cerr << "  FAIL: 6/8 expected >= 7 eighth-note clicks, got " << hits68.size() << "\n";
+        return false;
+    }
+    const bool accent68Ok = (hits68[0].second > hits68[1].second * 1.25f) &&
+                            (hits68[3].second > hits68[1].second * 1.10f) &&
+                            (hits68[6].second > hits68[1].second * 1.25f);
+    if (!accent68Ok) {
+        std::cerr << "  FAIL: 6/8 compound accent hierarchy failed!\n";
+        return false;
+    }
+
+    std::cout << "OK (3/4 hits=" << hits34.size() << ", 6/8 hits=" << hits68.size() << ")\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -301,6 +399,8 @@ int main() {
     ok &= testAsymmetricWarpAndAttackPreservation();
     ok &= testMetronomeClickAccuracy();
     ok &= testQuantizeGridMath();
+    ok &= testTempoDetectionAndSensitivityRange();
+    ok &= testTimeSignatureClicks();
 
     if (ok) {
         std::cout << "=== ALL TESTS PASSED ===\n";

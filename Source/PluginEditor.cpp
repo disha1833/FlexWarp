@@ -18,8 +18,8 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     setLookAndFeel(&lookAndFeel);
     setWantsKeyboardFocus(true);
     setResizable(true, true);
-    setResizeLimits(880, 500, 2200, 1400);
-    setSize(1080, 620);
+    setResizeLimits(950, 500, 2200, 1400);
+    setSize(1100, 620);
 
     timeline.onRequestLoadTarget    = [this] { openTargetFilePicker(); };
     timeline.onRequestLoadReference = [this] { openReferenceFilePicker(); };
@@ -59,9 +59,15 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     syncBpmBtn.setTooltip("OFF = Manual BPM. ON = Sync BPM to DAW.");
     syncBpmAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(apvts, "syncToHost", syncBpmBtn);
 
+    timeSigBox.addItemList({ "4/4", "3/4", "6/8", "2/4", "5/4", "7/8", "12/8" }, 1);
+    timeSigBox.setTooltip("Grid and click time signature (bars & beat accents)");
+    timeSigAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(apvts, "timeSignature", timeSigBox);
+    timeSigBox.onChange = [this] { timeline.invalidateCache(); timeline.repaint(); };
+
     gridBox.addItemList({ "1/4", "1/8", "1/16", "1/32", "1/8T", "1/16T" }, 1);
     gridBox.setTooltip("Quantize grid subdivision");
     gridAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(apvts, "gridDivision", gridBox);
+    gridBox.onChange = [this] { timeline.invalidateCache(); timeline.repaint(); };
 
     quantizeBtn.setColour(juce::TextButton::buttonColourId, Theme::accentGold);
     quantizeBtn.setColour(juce::TextButton::textColourOffId, Theme::bgDark);
@@ -70,7 +76,7 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
 
     clickBtn.setClickingTogglesState(true);
     clickBtn.setColour(juce::TextButton::buttonOnColourId, Theme::accentCyan);
-    clickBtn.setTooltip("Built-in metronome click locked to plugin BPM (Shortcut: C)");
+    clickBtn.setTooltip("Built-in metronome click locked to plugin BPM & time signature (Shortcut: C)");
     clickAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(apvts, "clickEnabled", clickBtn);
 
     loadRefBtn.setColour(juce::TextButton::buttonColourId, Theme::accentViolet.withAlpha(0.22f));
@@ -115,11 +121,37 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     modeBox.setTooltip("Smart transient detection mode (Guitar / Poly uses ComplexFlux + NINOS2)");
     modeAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment>(apvts, "detectionMode", modeBox);
 
-    setupSlider(sensSlider, Theme::accentGold, "Transient sensitivity (live confidence filter)");
+    setupSlider(sensSlider, Theme::accentGold, "Transient sensitivity (live confidence filter - drag to add/hide transient markers)");
     sensAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, "sensitivity", sensSlider);
+    sensSlider.onValueChange = [this] {
+        updateSensitivityLabel();
+        timeline.invalidateCache();
+        timeline.repaint();
+    };
 
     setupSlider(shortenSlider, Theme::accentOrange, "Shorten feel: Left = Elastic, Center = Hybrid, Right = Phase-Aligned Trim");
     shortenAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, "shortenBlend", shortenSlider);
+
+    detectTempoBtn.setClickingTogglesState(true);
+    detectTempoBtn.setColour(juce::TextButton::buttonOnColourId, Theme::accentViolet);
+    detectTempoBtn.setTooltip("Advisory tempo detector ON/OFF: estimates loaded track BPM for reference ONLY (never auto-applies to grid)");
+    detectTempoAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(apvts, "detectTempo", detectTempoBtn);
+
+    detectedBpmBtn.setColour(juce::TextButton::buttonColourId, Theme::controlBg);
+    detectedBpmBtn.setColour(juce::TextButton::textColourOffId, Theme::accentViolet.brighter(0.25f));
+    detectedBpmBtn.setTooltip("Detected track tempo (advisory only - NOT auto-applied). Click to copy into Manual BPM if desired.");
+    detectedBpmBtn.onClick = [this] {
+        const double est = processor.getEstimatedBpm();
+        if (est >= 30.0 && est <= 300.0) {
+            processor.setManualBpm(est);
+            updateBpmDisplay();
+            transientToastText = "Copied advisory tempo (" + juce::String(est, 1) + " BPM) to Manual BPM";
+            toastExpiresAtMs = juce::Time::getMillisecondCounterHiRes() + 3000.0;
+            updateStatusText();
+            timeline.invalidateCache();
+            timeline.repaint();
+        }
+    };
 
     snapBtn.setClickingTogglesState(true);
     snapBtn.setToggleState(true, juce::dontSendNotification);
@@ -210,9 +242,10 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     cpuLabel.setJustificationType(juce::Justification::centredRight);
 
     for (juce::Component* c : std::initializer_list<juce::Component*> {
-             &playBtn, &stopBtn, &bpmEditor, &syncBpmBtn, &gridBox, &quantizeBtn, &clickBtn,
+             &playBtn, &stopBtn, &bpmEditor, &syncBpmBtn, &timeSigBox, &gridBox, &quantizeBtn, &clickBtn,
              &loadRefBtn, &refModeBtn, &refMuteBtn, &clearRefBtn, &undoBtn, &redoBtn, &dragToDawBtn, &moreBtn,
-             &modeBox, &sensLbl, &sensSlider, &shortenLbl, &shortenSlider, &snapBtn, &bypassBtn,
+             &modeBox, &sensLbl, &sensSlider, &shortenLbl, &shortenSlider,
+             &detectTempoBtn, &detectedBpmBtn, &snapBtn, &bypassBtn,
              &timeline, &statusLabel, &cpuLabel }) {
         addAndMakeVisible(c);
     }
@@ -226,7 +259,9 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     }
 
     updateDrawerVisibility();
+    updateSensitivityLabel();
     updateBpmDisplay();
+    updateDetectedTempoBadge();
     updateStatusText();
     attachEdisonDropTargetIfReady();
     startTimerHz(30);
@@ -372,39 +407,42 @@ void FlexWarpEditor::resized() {
     loadRefBtn.setButtonText(hasRef ? "Ref..." : "+ Ref");
 
     // --- Row 1: Clean, generously spaced essentials ---
-    constexpr int gap = 6;
-    playBtn.setBounds(row1.removeFromLeft(54));      row1.removeFromLeft(gap);
-    stopBtn.setBounds(row1.removeFromLeft(48));      row1.removeFromLeft(14);
+    constexpr int gap = 4;
+    playBtn.setBounds(row1.removeFromLeft(50));      row1.removeFromLeft(gap);
+    stopBtn.setBounds(row1.removeFromLeft(44));      row1.removeFromLeft(10);
 
-    bpmEditor.setBounds(row1.removeFromLeft(62));    row1.removeFromLeft(4);
-    syncBpmBtn.setBounds(row1.removeFromLeft(48));   row1.removeFromLeft(14);
+    bpmEditor.setBounds(row1.removeFromLeft(58));    row1.removeFromLeft(gap);
+    syncBpmBtn.setBounds(row1.removeFromLeft(44));   row1.removeFromLeft(10);
 
-    gridBox.setBounds(row1.removeFromLeft(66));      row1.removeFromLeft(gap);
-    quantizeBtn.setBounds(row1.removeFromLeft(90));  row1.removeFromLeft(14);
+    timeSigBox.setBounds(row1.removeFromLeft(54));   row1.removeFromLeft(gap);
+    gridBox.setBounds(row1.removeFromLeft(60));      row1.removeFromLeft(6);
+    quantizeBtn.setBounds(row1.removeFromLeft(84));  row1.removeFromLeft(10);
 
-    clickBtn.setBounds(row1.removeFromLeft(52));     row1.removeFromLeft(14);
+    clickBtn.setBounds(row1.removeFromLeft(48));     row1.removeFromLeft(10);
 
-    loadRefBtn.setBounds(row1.removeFromLeft(56));   row1.removeFromLeft(4);
+    loadRefBtn.setBounds(row1.removeFromLeft(52));   row1.removeFromLeft(gap);
     if (hasRef) {
-        refModeBtn.setBounds(row1.removeFromLeft(48)); row1.removeFromLeft(4);
-        refMuteBtn.setBounds(row1.removeFromLeft(48)); row1.removeFromLeft(4);
-        clearRefBtn.setBounds(row1.removeFromLeft(24));
+        refModeBtn.setBounds(row1.removeFromLeft(44)); row1.removeFromLeft(gap);
+        refMuteBtn.setBounds(row1.removeFromLeft(44)); row1.removeFromLeft(gap);
+        clearRefBtn.setBounds(row1.removeFromLeft(22));
     }
 
-    moreBtn.setBounds(row1.removeFromRight(66));       row1.removeFromRight(8);
-    dragToDawBtn.setBounds(row1.removeFromRight(96));  row1.removeFromRight(10);
-    redoBtn.setBounds(row1.removeFromRight(46));       row1.removeFromRight(4);
-    undoBtn.setBounds(row1.removeFromRight(46));
+    moreBtn.setBounds(row1.removeFromRight(60));       row1.removeFromRight(6);
+    dragToDawBtn.setBounds(row1.removeFromRight(90));  row1.removeFromRight(6);
+    redoBtn.setBounds(row1.removeFromRight(42));       row1.removeFromRight(gap);
+    undoBtn.setBounds(row1.removeFromRight(42));
 
     // --- Row 2: Minimal Flex Strip ---
-    modeBox.setBounds(row2.removeFromLeft(120));       row2.removeFromLeft(16);
-    sensLbl.setBounds(row2.removeFromLeft(68));        row2.removeFromLeft(6);
-    sensSlider.setBounds(row2.removeFromLeft(130));    row2.removeFromLeft(18);
-    shortenLbl.setBounds(row2.removeFromLeft(52));     row2.removeFromLeft(6);
-    shortenSlider.setBounds(row2.removeFromLeft(130));
+    modeBox.setBounds(row2.removeFromLeft(116));       row2.removeFromLeft(12);
+    sensLbl.setBounds(row2.removeFromLeft(66));        row2.removeFromLeft(4);
+    sensSlider.setBounds(row2.removeFromLeft(124));    row2.removeFromLeft(14);
+    shortenLbl.setBounds(row2.removeFromLeft(50));     row2.removeFromLeft(4);
+    shortenSlider.setBounds(row2.removeFromLeft(124));
 
-    bypassBtn.setBounds(row2.removeFromRight(72));     row2.removeFromRight(8);
-    snapBtn.setBounds(row2.removeFromRight(56));
+    bypassBtn.setBounds(row2.removeFromRight(68));     row2.removeFromRight(6);
+    snapBtn.setBounds(row2.removeFromRight(48));       row2.removeFromRight(12);
+    detectedBpmBtn.setBounds(row2.removeFromRight(78)); row2.removeFromRight(4);
+    detectTempoBtn.setBounds(row2.removeFromRight(82));
 
     // --- Collapsible Row 3: More Drawer ---
     if (showMoreDrawer) {
@@ -467,6 +505,27 @@ void FlexWarpEditor::updateBpmDisplay() {
         if (bpmEditor.getText() != text)
             bpmEditor.setText(text, false);
     }
+}
+
+void FlexWarpEditor::updateSensitivityLabel() {
+    const int pct = static_cast<int>(std::lround(sensSlider.getValue() * 100.0));
+    const juce::String txt = "Sens " + juce::String(pct) + "%";
+    if (sensLbl.getText() != txt)
+        sensLbl.setText(txt, juce::dontSendNotification);
+}
+
+void FlexWarpEditor::updateDetectedTempoBadge() {
+    const bool detectOn = processor.getAPVTS().getRawParameterValue("detectTempo")->load() > 0.5f;
+    const double est = processor.getEstimatedBpm();
+    detectedBpmBtn.setVisible(detectOn);
+    if (!detectOn)
+        return;
+
+    const bool hasEst = (est >= 30.0 && est <= 300.0);
+    const juce::String label = hasEst ? ("Est: " + juce::String(est, 1)) : "Est: --";
+    if (detectedBpmBtn.getButtonText() != label)
+        detectedBpmBtn.setButtonText(label);
+    detectedBpmBtn.setEnabled(hasEst);
 }
 
 void FlexWarpEditor::updateStatusText() {
@@ -533,14 +592,18 @@ void FlexWarpEditor::timerCallback() {
     const bool uiChanged = (uiVer != lastObservedUiCounter);
     if (uiChanged) {
         lastObservedUiCounter = uiVer;
+        updateSensitivityLabel();
         updateBpmDisplay();
+        updateDetectedTempoBadge();
         updateStatusText();
         timeline.repaint();
     } else {
         // Refresh status/CPU text cleanly at ~6 Hz instead of 30 Hz
         if (++statusRefreshDiv >= 5) {
             statusRefreshDiv = 0;
+            updateSensitivityLabel();
             updateBpmDisplay();
+            updateDetectedTempoBadge();
             updateStatusText();
         }
         // During playback, timeline.paint() only blits the cached bitmap + 1 playhead line!

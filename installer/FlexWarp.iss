@@ -3,7 +3,7 @@
 ; and optionally installs the Standalone desktop app.
 
 #define AppName "FlexWarp"
-#define AppVersion "1.0.1"
+#define AppVersion "1.0.2"
 #define AppPublisher "FlexWarp Audio"
 
 [Setup]

@@ -21,6 +21,35 @@ enum class GridDivision : int {
     SixteenthTriplet = 5  // 1/16T
 };
 
+enum class TimeSignature : int {
+    FourFour   = 0, // 4/4
+    ThreeFour  = 1, // 3/4
+    SixEight   = 2, // 6/8
+    TwoFour    = 3, // 2/4
+    FiveFour   = 4, // 5/4
+    SevenEight = 5, // 7/8
+    TwelveEight = 6 // 12/8
+};
+
+struct TimeSigSpec {
+    int numerator = 4;             // Beats per bar
+    int denominator = 4;           // Note value of one beat (4 = quarter, 8 = eighth)
+    double beatUnitInQuarters = 1.0; // 1.0 for /4 meters, 0.5 for /8 meters
+};
+
+inline TimeSigSpec getTimeSigSpec(TimeSignature ts) {
+    switch (ts) {
+        case TimeSignature::FourFour:    return { 4, 4, 1.0 };
+        case TimeSignature::ThreeFour:   return { 3, 4, 1.0 };
+        case TimeSignature::SixEight:    return { 6, 8, 0.5 };
+        case TimeSignature::TwoFour:     return { 2, 4, 1.0 };
+        case TimeSignature::FiveFour:    return { 5, 4, 1.0 };
+        case TimeSignature::SevenEight:  return { 7, 8, 0.5 };
+        case TimeSignature::TwelveEight: return { 12, 8, 0.5 };
+        default:                         return { 4, 4, 1.0 };
+    }
+}
+
 inline double getBeatsPerGridDivision(GridDivision div) {
     switch (div) {
         case GridDivision::Quarter:          return 1.0;
@@ -51,7 +80,6 @@ struct WarpMarker {
 
 struct WarpSettings {
     // 0.0 = pure elastic stretch when shortening; 1.0 = pure slice-and-crossfade trim when shortening
-    // Default 0.55 = natural hybrid: gentle elastic tighten + phase-aligned tail splice
     float shortenBlend = 0.55f;
 
     // Maximum natural elastic compression ratio before switching the remainder to crossfade trim
@@ -70,6 +98,7 @@ struct WarpSettings {
 struct QuantizeSettings {
     double bpm = 120.0;
     bool syncToHost = false;
+    TimeSignature timeSig = TimeSignature::FourFour;
     GridDivision grid = GridDivision::Sixteenth;
     float strength = 1.0f;            // 0.0 .. 1.0 (0% to 100% pull toward grid)
     float swing = 0.0f;               // 0.0 .. 0.66 (delays off-beat subdivisions)
@@ -83,9 +112,9 @@ inline int64_t quantizeSampleToGrid(int64_t samplePos,
     if (sampleRate <= 0.0 || q.bpm <= 0.0)
         return samplePos;
 
-    const double samplesPerBeat = (60.0 / q.bpm) * sampleRate;
-    const double beatsPerStep = getBeatsPerGridDivision(q.grid);
-    const double samplesPerStep = samplesPerBeat * beatsPerStep;
+    const double samplesPerQuarter = (60.0 / q.bpm) * sampleRate;
+    const double quartersPerStep = getBeatsPerGridDivision(q.grid);
+    const double samplesPerStep = samplesPerQuarter * quartersPerStep;
     if (samplesPerStep < 1.0)
         return samplePos;
 
@@ -94,7 +123,6 @@ inline int64_t quantizeSampleToGrid(int64_t samplePos,
     const int64_t nearestStep = static_cast<int64_t>(std::llround(stepFloat));
 
     double targetStep = static_cast<double>(nearestStep);
-    // Apply swing to odd-numbered grid steps (off-beats)
     if (q.swing > 0.0001f && (std::abs(nearestStep) % 2 == 1)) {
         targetStep += static_cast<double>(q.swing) * 0.5;
     }

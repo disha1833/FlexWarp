@@ -73,6 +73,8 @@ private:
     void pasteAudioFromClipboard(bool intoReference);
     void handleTapTempo();
     void updateBpmDisplay();
+    void updateDetectedTempoBadge();
+    void updateSensitivityLabel();
     void updateStatusText();
     void updateDrawerVisibility();
 
@@ -88,6 +90,7 @@ private:
     juce::TextButton stopBtn      { "Stop" };
     juce::TextEditor bpmEditor;
     juce::TextButton syncBpmBtn   { "DAW" };
+    juce::ComboBox timeSigBox;
     juce::ComboBox gridBox;
     juce::TextButton quantizeBtn  { "QUANTIZE" };
     juce::TextButton clickBtn     { "Click" };
@@ -102,10 +105,12 @@ private:
 
     // Row 2 - Minimal Flex Strip (core musical controls only)
     juce::ComboBox modeBox;
-    juce::Label sensLbl           { {}, "Sensitivity" };
+    juce::Label sensLbl           { {}, "Sens 55%" };
     juce::Slider sensSlider;
     juce::Label shortenLbl        { {}, "Shorten" };
     juce::Slider shortenSlider;
+    juce::TextButton detectTempoBtn { "Detect BPM" };
+    juce::TextButton detectedBpmBtn { "Est: --" };
     juce::TextButton snapBtn      { "Snap" };
     juce::TextButton bypassBtn    { "Orig A/B" };
 
@@ -139,7 +144,9 @@ private:
 
     // APVTS attachments
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> syncBpmAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> timeSigAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> gridAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> detectTempoAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> strengthAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> swingAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> clickAtt;

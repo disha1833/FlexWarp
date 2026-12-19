@@ -32,16 +32,22 @@ FlexWarpProcessor::FlexWarpProcessor()
     apvts.addParameterListener("sensitivity", this);
     apvts.addParameterListener("shortenBlend", this);
     apvts.addParameterListener("preserveAttack", this);
+    apvts.addParameterListener("timeSignature", this);
+    apvts.addParameterListener("detectTempo", this);
 
     // Run offline analysis & segment warping at low priority so FL Studio's audio thread is never starved
     startThread(juce::Thread::Priority::low);
 }
 
 FlexWarpProcessor::~FlexWarpProcessor() {
+    aliveFlag->store(false, std::memory_order_release);
+    keepAliveTimer.stopTimer();
     apvts.removeParameterListener("detectionMode", this);
     apvts.removeParameterListener("sensitivity", this);
     apvts.removeParameterListener("shortenBlend", this);
     apvts.removeParameterListener("preserveAttack", this);
+    apvts.removeParameterListener("timeSignature", this);
+    apvts.removeParameterListener("detectTempo", this);
     signalThreadShouldExit();
     notify();
     stopThread(4000);
@@ -58,8 +64,15 @@ juce::AudioProcessorValueTreeState::ParameterLayout FlexWarpProcessor::createPar
         juce::ParameterID("syncToHost", 1), "Sync to DAW BPM", false));
 
     params.push_back(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID("timeSignature", 1), "Time Signature",
+        juce::StringArray { "4/4", "3/4", "6/8", "2/4", "5/4", "7/8", "12/8" }, 0));
+
+    params.push_back(std::make_unique<juce::AudioParameterChoice>(
         juce::ParameterID("gridDivision", 1), "Grid",
         juce::StringArray { "1/4", "1/8", "1/16", "1/32", "1/8T", "1/16T" }, 2));
+
+    params.push_back(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID("detectTempo", 1), "Detect BPM", true));
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("quantizeStrength", 1), "Strength",
@@ -100,6 +113,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout FlexWarpProcessor::createPar
 
     params.push_back(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID("bypassWarp", 1), "Original A/B", false));
+
+    // Automatable keep-alive parameter pulsed while internal transport/recording is active
+    // so hosts with aggressive Smart Disable (like FL Studio Fruity Wrapper) never suspend playback.
+    params.push_back(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID("transportWake", 1), "Transport Keep-Alive",
+        juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f), 0.25f));
 
     return { params.begin(), params.end() };
 }
@@ -216,6 +235,8 @@ void FlexWarpProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     const float refVol   = refMuted ? 0.0f : apvts.getRawParameterValue("refVolume")->load();
     const double effBpm  = getEffectiveBpm();
     const int64_t beat1  = beatOneOffsetSample.load(std::memory_order_relaxed);
+    const auto tsSpec    = getTimeSigSpec(static_cast<TimeSignature>(
+        static_cast<int>(apvts.getRawParameterValue("timeSignature")->load())));
 
     // Smooth 5 ms gain ramp step for click-free play/pause/stop transitions
     const float rampStep = 1.0f / std::max(16.0f, static_cast<float>(0.005 * sr));
@@ -273,7 +294,8 @@ void FlexWarpProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
                 }
 
                 const float clickSample = shouldPlay
-                                              ? metronome.processSample(cursor, effBpm, beat1, 4, clickOn, clickVol)
+                                              ? metronome.processSample(cursor, effBpm, beat1, tsSpec.numerator,
+                                                                        clickOn, clickVol, tsSpec.beatUnitInQuarters)
                                               : 0.0f;
 
                 float s0 = clickSample;
@@ -329,7 +351,8 @@ void FlexWarpProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
         float* out0 = outCh > 0 ? mainOutBus.getWritePointer(0) : nullptr;
         float* out1 = outCh > 1 ? mainOutBus.getWritePointer(1) : nullptr;
         for (int i = 0; i < numSamples; ++i) {
-            const float clickSample = metronome.processSample(cursor, effBpm, beat1, 4, true, clickVol);
+            const float clickSample = metronome.processSample(cursor, effBpm, beat1, tsSpec.numerator,
+                                                              true, clickVol, tsSpec.beatUnitInQuarters);
             if (out0 != nullptr) out0[i] = softLimitCeiling(out0[i] + clickSample);
             if (out1 != nullptr) out1[i] = softLimitCeiling(out1[i] + clickSample);
             ++cursor;
@@ -424,6 +447,8 @@ void FlexWarpProcessor::installTargetClip(std::shared_ptr<ImmutableAudioClip> cl
     }
 
     hasTargetAtomic.store(true, std::memory_order_relaxed);
+    estimatedBpm.store(0.0, std::memory_order_relaxed);
+    tempoConfidence.store(0.0f, std::memory_order_relaxed);
     playheadSample.store(0, std::memory_order_relaxed);
     beatOneOffsetSample.store(0, std::memory_order_relaxed);
     loopStartSample.store(0, std::memory_order_relaxed);
@@ -515,6 +540,7 @@ void FlexWarpProcessor::startRecording(bool alsoRecordSidechainRef) {
     refRecFifo.reset();
     recordingSidechain.store(alsoRecordSidechainRef, std::memory_order_relaxed);
     recordingActive.store(true, std::memory_order_relaxed);
+    updateKeepAliveTimerState();
     notify();
     uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
 }
@@ -523,6 +549,7 @@ void FlexWarpProcessor::stopRecording() {
     if (!recordingActive.exchange(false, std::memory_order_relaxed))
         return;
 
+    updateKeepAliveTimerState();
     flushRecordingFifos();
 
     const int n = static_cast<int>(recAccumTargetL.size());
@@ -586,22 +613,90 @@ void FlexWarpProcessor::flushRecordingFifos() {
         drain(refRecFifo, refRecRing, recAccumRefL, recAccumRefR, &recSidechainHadSignal);
 }
 
+void FlexWarpProcessor::sendHostWakePulse() {
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm == nullptr)
+        return;
+
+    auto doPulse = [this]() {
+        if (auto* p = apvts.getParameter("transportWake")) {
+            const bool next = !wakeToggle.exchange(!wakeToggle.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            const float val = next ? 0.75f : 0.25f;
+            p->beginChangeGesture();
+            p->setValueNotifyingHost(val);
+            p->endChangeGesture();
+        }
+    };
+
+    if (mm->isThisTheMessageThread()) {
+        doPulse();
+    } else {
+        auto alive = aliveFlag;
+        juce::MessageManager::callAsync([this, alive, doPulse]() {
+            if (alive->load(std::memory_order_acquire))
+                doPulse();
+        });
+    }
+}
+
+void FlexWarpProcessor::updateKeepAliveTimerState() {
+    auto* mm = juce::MessageManager::getInstanceWithoutCreating();
+    if (mm == nullptr)
+        return;
+
+    auto syncTimer = [this]() {
+        const bool active = internalPlaying.load(std::memory_order_relaxed)
+                         || recordingActive.load(std::memory_order_relaxed);
+        sendHostWakePulse();
+        if (active) {
+            if (!keepAliveTimer.isTimerRunning())
+                keepAliveTimer.startTimer(900);
+        } else {
+            keepAliveTimer.stopTimer();
+        }
+    };
+
+    if (mm->isThisTheMessageThread()) {
+        syncTimer();
+    } else {
+        auto alive = aliveFlag;
+        juce::MessageManager::callAsync([this, alive, syncTimer]() {
+            if (alive->load(std::memory_order_acquire))
+                syncTimer();
+        });
+    }
+}
+
+void FlexWarpProcessor::keepAliveTickOnMessageThread() {
+    const bool active = internalPlaying.load(std::memory_order_relaxed)
+                     || recordingActive.load(std::memory_order_relaxed);
+    if (active) {
+        sendHostWakePulse();
+    } else {
+        keepAliveTimer.stopTimer();
+    }
+}
+
 void FlexWarpProcessor::togglePlay() {
     const bool next = !internalPlaying.load(std::memory_order_relaxed);
     if (next)
         metronome.reset();
     internalPlaying.store(next, std::memory_order_relaxed);
+    updateKeepAliveTimerState();
 }
 
 void FlexWarpProcessor::stopTransport() {
     internalPlaying.store(false, std::memory_order_relaxed);
     playheadSample.store(loopEnabled.load() ? loopStartSample.load() : 0, std::memory_order_relaxed);
     metronome.reset();
+    updateKeepAliveTimerState();
 }
 
 void FlexWarpProcessor::seekToSample(int64_t samplePos) {
     playheadSample.store(std::max<int64_t>(0, samplePos), std::memory_order_relaxed);
     metronome.reset();
+    if (internalPlaying.load(std::memory_order_relaxed))
+        sendHostWakePulse();
 }
 
 void FlexWarpProcessor::setLoopRegion(int64_t startSample, int64_t endSample) {
@@ -642,6 +737,7 @@ QuantizeSettings FlexWarpProcessor::getQuantizeSettings() const {
     QuantizeSettings q;
     q.bpm = getEffectiveBpm();
     q.syncToHost = apvts.getRawParameterValue("syncToHost")->load() > 0.5f;
+    q.timeSig = static_cast<TimeSignature>(static_cast<int>(apvts.getRawParameterValue("timeSignature")->load()));
     q.grid = static_cast<GridDivision>(static_cast<int>(apvts.getRawParameterValue("gridDivision")->load()));
     q.strength = apvts.getRawParameterValue("quantizeStrength")->load();
     q.swing = apvts.getRawParameterValue("swing")->load();
@@ -994,7 +1090,7 @@ juce::File FlexWarpProcessor::prepareDragToDawWav() const {
     return {};
 }
 
-void FlexWarpProcessor::parameterChanged(const juce::String& parameterID, float /*newValue*/) {
+void FlexWarpProcessor::parameterChanged(const juce::String& parameterID, float newValue) {
     if (parameterID == "detectionMode") {
         scheduleAnalyzeAndRender(true, 0.0);
     } else if (parameterID == "shortenBlend" || parameterID == "preserveAttack") {
@@ -1005,6 +1101,17 @@ void FlexWarpProcessor::parameterChanged(const juce::String& parameterID, float 
             updateAtomicCountsLocked();
         }
         uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
+    } else if (parameterID == "timeSignature") {
+        uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
+    } else if (parameterID == "detectTempo") {
+        if (newValue > 0.5f) {
+            if (hasTargetAtomic.load(std::memory_order_relaxed))
+                scheduleAnalyzeAndRender(true, 0.0);
+        } else {
+            estimatedBpm.store(0.0, std::memory_order_relaxed);
+            tempoConfidence.store(0.0f, std::memory_order_relaxed);
+            uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1054,12 +1161,16 @@ void FlexWarpProcessor::run() {
         if (doAnalyze) {
             const auto mode = static_cast<DetectionMode>(
                 static_cast<int>(apvts.getRawParameterValue("detectionMode")->load()));
-            auto analysis = transientDetector.analyze(src->buffer, src->sampleRate, mode);
+            const bool doDetectTempo = apvts.getRawParameterValue("detectTempo")->load() > 0.5f;
+            auto analysis = transientDetector.analyze(src->buffer, src->sampleRate, mode, doDetectTempo);
             {
                 std::lock_guard<std::mutex> lg(stateMutex);
                 allCandidates = std::move(analysis.candidates);
                 updateAtomicCountsLocked();
             }
+            // Advisory only: expose detected BPM for display without touching Manual BPM or grid
+            estimatedBpm.store(doDetectTempo ? analysis.estimatedBpm : 0.0, std::memory_order_relaxed);
+            tempoConfidence.store(doDetectTempo ? analysis.tempoConfidence : 0.0f, std::memory_order_relaxed);
             uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
         }
 

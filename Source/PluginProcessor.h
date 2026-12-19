@@ -91,6 +91,8 @@ public:
     // BPM & Grid helpers
     double getEffectiveBpm() const noexcept;
     double getHostBpm() const noexcept { return lastHostBpm.load(std::memory_order_relaxed); }
+    double getEstimatedBpm() const noexcept { return estimatedBpm.load(std::memory_order_relaxed); }
+    float getTempoConfidence() const noexcept { return tempoConfidence.load(std::memory_order_relaxed); }
     void setManualBpm(double newBpm);
     void setBeatOneOffset(int64_t samplePos);
     int64_t getBeatOneOffset() const noexcept { return beatOneOffsetSample.load(std::memory_order_relaxed); }
@@ -143,8 +145,17 @@ private:
         double retiredAtMs = 0.0;
     };
 
+    struct KeepAliveTimer : public juce::Timer {
+        FlexWarpProcessor& owner;
+        explicit KeepAliveTimer(FlexWarpProcessor& p) : owner(p) {}
+        void timerCallback() override { owner.keepAliveTickOnMessageThread(); }
+    };
+
     void run() override; // Low-priority background analysis & segment rendering worker
     void parameterChanged(const juce::String& parameterID, float newValue) override;
+    void sendHostWakePulse();
+    void updateKeepAliveTimerState();
+    void keepAliveTickOnMessageThread();
 
     std::shared_ptr<ImmutableAudioClip> readAndResampleFromReader(std::unique_ptr<juce::AudioFormatReader> reader,
                                                                   const juce::String& name,
@@ -202,6 +213,8 @@ private:
     MetronomeClick metronome;
     std::atomic<double> currentSampleRate { 44100.0 };
     std::atomic<double> lastHostBpm { 120.0 };
+    std::atomic<double> estimatedBpm { 0.0 };
+    std::atomic<float> tempoConfidence { 0.0f };
     std::atomic<int64_t> beatOneOffsetSample { 0 };
     std::atomic<int64_t> playheadSample { 0 };
     std::atomic<bool> internalPlaying { false };
@@ -211,6 +224,11 @@ private:
     std::atomic<int64_t> loopStartSample { 0 };
     std::atomic<int64_t> loopEndSample { 0 };
     std::atomic<float> cpuLoadPercent { 0.0f };
+
+    // FL Studio Smart Disable keep-alive (sends lightweight VST3 performEdit pulses on Message Thread while playing)
+    std::shared_ptr<std::atomic<bool>> aliveFlag { std::make_shared<std::atomic<bool>>(true) };
+    std::atomic<bool> wakeToggle { false };
+    KeepAliveTimer keepAliveTimer { *this };
 
     // Audio-thread-only anti-click state
     float smoothPlayGain = 0.0f;

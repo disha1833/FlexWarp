@@ -33,13 +33,15 @@ public:
                         int64_t beatOneOffsetSample,
                         int beatsPerBar,
                         bool enabled,
-                        float volume) noexcept {
+                        float volume,
+                        double beatUnitInQuarters = 1.0) noexcept {
         if (!enabled || volume <= 0.0001f || bpm <= 0.0) {
             activeEnv *= 0.99f;
             return 0.0f;
         }
 
-        const double samplesPerBeat = (60.0 / bpm) * sampleRate;
+        const double unit = std::clamp(beatUnitInQuarters, 0.25, 2.0);
+        const double samplesPerBeat = (60.0 / bpm) * sampleRate * unit;
         if (samplesPerBeat < 64.0)
             return 0.0f;
 
@@ -54,8 +56,11 @@ public:
             // Fire click when crossing into a new beat (within first 3 ms so seeking mid-beat doesn't fire late)
             if (distFromBeat >= 0.0 && distFromBeat < sampleRate * 0.003) {
                 const int barMod = std::max(1, beatsPerBar);
-                const bool isDownbeat = ((beatIndex % barMod) + barMod) % barMod == 0;
-                trigger(isDownbeat);
+                const int beatInBar = static_cast<int>(((beatIndex % barMod) + barMod) % barMod);
+                const bool isDownbeat = (beatInBar == 0);
+                // Compound meters (6/8, 12/8): subtle secondary accent every 3 eighth notes
+                const bool isSecondaryAccent = !isDownbeat && unit < 0.75 && (barMod == 6 || barMod == 12) && (beatInBar % 3 == 0);
+                trigger(isDownbeat, isSecondaryAccent);
             }
             lastBeatIndex = beatIndex;
         }
@@ -76,13 +81,13 @@ public:
     }
 
     // Utility for testing / beat queries
-    void trigger(bool downbeat) noexcept {
-        const double freq = downbeat ? 1560.0 : 1040.0;
-        const double decayMs = downbeat ? 20.0 : 14.0;
+    void trigger(bool downbeat, bool secondaryAccent = false) noexcept {
+        const double freq = downbeat ? 1560.0 : (secondaryAccent ? 1260.0 : 1040.0);
+        const double decayMs = downbeat ? 20.0 : (secondaryAccent ? 16.0 : 14.0);
         phase = 0.0;
         phaseInc = kTwoPi * freq / sampleRate;
         activeEnv = 1.0f;
-        currentGain = downbeat ? 0.52f : 0.34f;
+        currentGain = downbeat ? 0.52f : (secondaryAccent ? 0.42f : 0.32f);
         decayCoeff = static_cast<float>(std::exp(-5.0 / (decayMs * 0.001 * sampleRate)));
     }
 
