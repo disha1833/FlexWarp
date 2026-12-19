@@ -556,6 +556,42 @@ juce::AudioBuffer<float> AsymmetricWarpEngine::render(const juce::AudioBuffer<fl
         }
     }
 
+    // Overshoot guard: stretching / overlapping tails can push peaks slightly above the original
+    // recording, which hard-clips in the DAW. Offline, pull any overshoot down with smooth,
+    // short gain dips (never a hard clip), keeping the render at or below the source peak.
+    {
+        float srcPeak = 0.0f;
+        for (int c = 0; c < sourceAudio.getNumChannels(); ++c)
+            srcPeak = std::max(srcPeak, sourceAudio.getMagnitude(c, 0, sourceAudio.getNumSamples()));
+        const float ceiling = std::min(std::max(srcPeak, 0.05f), 0.985f);
+        const int n = output.getNumSamples();
+        std::vector<float> gainEnv;
+        const int half = std::max(8, static_cast<int>(std::llround(0.006 * sampleRate)));
+        for (int i = 0; i < n; ++i) {
+            float pk = 0.0f;
+            for (int c = 0; c < numCh; ++c)
+                pk = std::max(pk, std::abs(output.getReadPointer(c)[i]));
+            if (pk <= ceiling)
+                continue;
+            if (gainEnv.empty())
+                gainEnv.assign(static_cast<size_t>(n), 1.0f);
+            const float need = ceiling / pk;
+            const int a = std::max(0, i - half), b = std::min(n - 1, i + half);
+            for (int k = a; k <= b; ++k) {
+                const float t = static_cast<float>(k - i) / static_cast<float>(half);
+                const float hann = 0.5f * (1.0f + std::cos(t * 3.14159265f));
+                gainEnv[static_cast<size_t>(k)] = std::min(gainEnv[static_cast<size_t>(k)],
+                                                           1.0f - (1.0f - need) * hann);
+            }
+        }
+        if (!gainEnv.empty())
+            for (int c = 0; c < numCh; ++c) {
+                float* o = output.getWritePointer(c);
+                for (int i = 0; i < n; ++i)
+                    o[i] *= gainEnv[static_cast<size_t>(i)];
+            }
+    }
+
     // Keep cache bounded so long editing sessions stay lightweight in RAM
     if (segmentCache.size() > 2048) {
         segmentCache.clear();

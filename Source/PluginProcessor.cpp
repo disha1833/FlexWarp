@@ -10,10 +10,11 @@ constexpr int kMaxUndoHistory = 64;
 
 inline float softLimitCeiling(float x) noexcept {
     const float ax = std::abs(x);
-    if (ax <= 0.94f)
+    // Transparent below -0.2 dBFS so hot recordings are never coloured; only catches stray overs.
+    if (ax <= 0.977f)
         return x;
-    const float excess = ax - 0.94f;
-    const float limited = 0.94f + 0.055f * std::tanh(excess * 18.0f);
+    const float excess = ax - 0.977f;
+    const float limited = 0.977f + 0.022f * std::tanh(excess * 45.0f);
     return (x >= 0.0f) ? limited : -limited;
 }
 } // namespace

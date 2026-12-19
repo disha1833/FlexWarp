@@ -428,6 +428,11 @@ bool testClickFreeSeams() {
         worstSeamErr = std::max(worstSeamErr, std::abs(warped.getSample(0, d0 - 1) - guitar.getSample(0, s0 - 1)));
     }
 
+    float srcPeak = 0.0f, outPeak = 0.0f;
+    for (int i = 0; i < guitar.getNumSamples(); ++i) srcPeak = std::max(srcPeak, std::abs(guitar.getSample(0, i)));
+    for (int i = 0; i < warped.getNumSamples(); ++i) outPeak = std::max(outPeak, std::abs(warped.getSample(0, i)));
+    std::cout << "peak src/out = " << srcPeak << "/" << outPeak << ", ";
+    if (outPeak > srcPeak * 1.001f + 1e-4f) { std::cerr << "  FAIL: output louder than source (clipping risk)!\n"; return false; }
     std::cout << "worst step near seams = " << worstStep << " (source max step " << srcMaxStep
               << "), pre-onset seam error = " << worstSeamErr << "\n";
     if (worstSeamErr > 1e-4f) {
