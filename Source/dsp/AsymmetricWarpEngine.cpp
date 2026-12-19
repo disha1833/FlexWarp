@@ -17,6 +17,25 @@ inline float readSourceSafe(const juce::AudioBuffer<float>& buf, int ch, int64_t
     return buf.getSample(ch, static_cast<int>(index));
 }
 
+// Smooth continuation past srcEnd: reflects the ringing tail around srcEnd - 1 with a gentle
+// 40 ms exponential decay so Signalsmith Stretch never reads the next note's attack AND never
+// encounters a hard step-to-zero discontinuity in its STFT lookahead window.
+inline float readWithSmoothTail(const juce::AudioBuffer<float>& buf,
+                                int ch,
+                                int64_t index,
+                                int64_t srcBegin,
+                                int64_t srcEnd,
+                                double sampleRate) noexcept {
+    if (index < srcEnd)
+        return readSourceSafe(buf, ch, index);
+    const int64_t over = index - srcEnd;
+    const int64_t avail = std::max<int64_t>(1, srcEnd - srcBegin);
+    const int64_t mirrorOff = std::min<int64_t>(over, avail - 1);
+    const float s = readSourceSafe(buf, ch, srcEnd - 1 - mirrorOff);
+    const float decaySamples = std::max(64.0f, static_cast<float>(0.040 * sampleRate));
+    return s * std::exp(-static_cast<float>(over) / decaySamples);
+}
+
 // Linear interpolation fallback for micro-segments (< 64 samples)
 juce::AudioBuffer<float> linearResampleRegion(const juce::AudioBuffer<float>& source,
                                               int64_t srcBegin,
@@ -106,12 +125,14 @@ juce::AudioBuffer<float> AsymmetricWarpEngine::stretchRegionWithContext(
     for (int c = 0; c < numCh; ++c) {
         float* ptr = seekBuf.getWritePointer(c);
         for (int i = 0; i < seekLen; ++i)
-            ptr[i] = readSourceSafe(sourceAudio, c, seekStart + i);
+            ptr[i] = readWithSmoothTail(sourceAudio, c, seekStart + i, srcBegin, srcEnd, sampleRate);
     }
     stretch.seek(seekBuf.getArrayOfReadPointers(), seekLen, playbackRate);
 
-    // Output collects `dstLen` samples from process() + `outLat` samples from flush()
-    // Aligned audio lives in [outLat, outLat + dstLen)
+    // Stream ALL `dstLen + outLat` samples continuously via process() instead of calling flush().
+    // Signalsmith's flush() performs an end-of-file anti-symmetric foldback at `-defaultInterval`
+    // (-30 ms) that causes an audible pre-transient tick when used on mid-clip segments.
+    // Aligned audio lives in [outLat, outLat + dstLen).
     const int64_t totalOutToCollect = dstLen + static_cast<int64_t>(outLat);
     juce::AudioBuffer<float> fullOut(numCh, static_cast<int>(totalOutToCollect));
     fullOut.clear();
@@ -125,13 +146,10 @@ juce::AudioBuffer<float> AsymmetricWarpEngine::stretchRegionWithContext(
     double exactInCursor = 0.0;
     const int64_t streamStart = srcBegin + static_cast<int64_t>(inLat);
 
-    while (produced < dstLen) {
-        const int thisOut = static_cast<int>(std::min<int64_t>(kOutChunk, dstLen - produced));
+    while (produced < totalOutToCollect) {
+        const int thisOut = static_cast<int>(std::min<int64_t>(kOutChunk, totalOutToCollect - produced));
         exactInCursor += static_cast<double>(thisOut) * playbackRate;
-        int64_t targetConsumed = (produced + thisOut >= dstLen)
-                                     ? srcLen
-                                     : std::clamp<int64_t>(static_cast<int64_t>(std::llround(exactInCursor)),
-                                                           consumed, srcLen);
+        const int64_t targetConsumed = std::max<int64_t>(consumed, static_cast<int64_t>(std::llround(exactInCursor)));
         const int thisIn = static_cast<int>(targetConsumed - consumed);
         if (inChunkBuf.getNumSamples() < std::max(1, thisIn))
             inChunkBuf.setSize(numCh, std::max(1, thisIn), false, false, true);
@@ -139,7 +157,7 @@ juce::AudioBuffer<float> AsymmetricWarpEngine::stretchRegionWithContext(
         for (int c = 0; c < numCh; ++c) {
             float* inPtr = inChunkBuf.getWritePointer(c);
             for (int i = 0; i < thisIn; ++i)
-                inPtr[i] = readSourceSafe(sourceAudio, c, streamStart + consumed + i);
+                inPtr[i] = readWithSmoothTail(sourceAudio, c, streamStart + consumed + i, srcBegin, srcEnd, sampleRate);
         }
 
         stretch.process(inChunkBuf.getArrayOfReadPointers(), thisIn,
@@ -150,15 +168,6 @@ juce::AudioBuffer<float> AsymmetricWarpEngine::stretchRegionWithContext(
 
         consumed = targetConsumed;
         produced += thisOut;
-    }
-
-    // Flush the remaining outputLatency samples
-    if (outLat > 0) {
-        juce::AudioBuffer<float> flushBuf(numCh, outLat);
-        flushBuf.clear();
-        stretch.flush(flushBuf.getArrayOfWritePointers(), outLat);
-        for (int c = 0; c < numCh; ++c)
-            fullOut.copyFrom(c, static_cast<int>(dstLen), flushBuf, c, 0, outLat);
     }
 
     juce::AudioBuffer<float> aligned(numCh, static_cast<int>(dstLen));
@@ -535,23 +544,45 @@ juce::AudioBuffer<float> AsymmetricWarpEngine::render(const juce::AudioBuffer<fl
                                    clean[i].sourceSample - clean[i - 1].sourceSample });
     }
 
-    // Blend the last few ms before every note start from the warped previous tail into the
-    // original pre-onset audio (smooth sin^2 amplitude-complementary fade, ends at weight 1.0).
-    const int64_t prerollMax = std::max<int64_t>(16, static_cast<int64_t>(std::llround(0.006 * sampleRate)));
+    // Blend the last 10 ms before every note start from the warped previous tail into the
+    // original pre-onset audio. Measure local phase correlation so phase-aligned signals use
+    // amplitude-complementary sin^2 (no loudness bump) while uncorrelated/inverted tails smoothly
+    // adapt toward equal-power cos/sin (no phase-cancellation notch). Ends at weight 1.0 so the
+    // protected attack itself stays bit-exact.
+    const int64_t prerollMax = std::max<int64_t>(16, static_cast<int64_t>(std::llround(0.010 * sampleRate)));
     for (const auto& bd : boundaries) {
         const int64_t n = std::min<int64_t>({ prerollMax, bd.dstBegin, bd.srcBegin,
                                               bd.prevDstLen / 2, bd.prevSrcLen / 2 });
         if (n < 8)
             continue;
+
+        double dot = 0.0, normA = 1e-12, normB = 1e-12;
+        for (int64_t k = 0; k < n; ++k) {
+            float a = 0.0f, b = 0.0f;
+            for (int c = 0; c < numCh; ++c) {
+                a += output.getSample(c, static_cast<int>(bd.dstBegin - n + k));
+                b += readSourceSafe(sourceAudio, c, bd.srcBegin - n + k);
+            }
+            dot += static_cast<double>(a) * static_cast<double>(b);
+            normA += static_cast<double>(a) * static_cast<double>(a);
+            normB += static_cast<double>(b) * static_cast<double>(b);
+        }
+        const float corr = static_cast<float>(std::clamp(dot / std::sqrt(normA * normB), -1.0, 1.0));
+        const float eqPowerMix = std::clamp((0.6f - corr) / 0.8f, 0.0f, 1.0f);
+
         for (int c = 0; c < numCh; ++c) {
             float* o = output.getWritePointer(c);
             for (int64_t k = 0; k < n; ++k) {
                 const float t = static_cast<float>(k + 1) / static_cast<float>(n);
                 const float sn = std::sin(t * kHalfPi);
-                const float w = sn * sn;
+                const float cs = std::cos(t * kHalfPi);
+                const float wOrigLin = sn * sn;
+                const float wPrevLin = 1.0f - wOrigLin;
+                const float wOrig = wOrigLin + eqPowerMix * (sn - wOrigLin);
+                const float wPrev = wPrevLin + eqPowerMix * (cs - wPrevLin);
                 const int64_t idx = bd.dstBegin - n + k;
                 const float srcS = readSourceSafe(sourceAudio, c, bd.srcBegin - n + k);
-                o[idx] = (1.0f - w) * o[idx] + w * srcS;
+                o[idx] = wPrev * o[idx] + wOrig * srcS;
             }
         }
     }

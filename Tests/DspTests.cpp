@@ -418,13 +418,20 @@ bool testClickFreeSeams() {
         srcMaxStep = std::max(srcMaxStep, std::abs(guitar.getSample(0, i) - guitar.getSample(0, i - 1)));
 
     const int win = static_cast<int>(0.008 * kSr);
+    const int preWin = static_cast<int>(0.045 * kSr);
     float worstStep = 0.0f;
     float worstSeamErr = 0.0f;
+    float worstPreD2 = 0.0f;
+    float srcPreD2 = 0.0f;
     for (size_t m = 1; m < markers.size(); ++m) {
         const int d0 = static_cast<int>(markers[m].targetSample);
         const int s0 = static_cast<int>(markers[m].sourceSample);
         for (int i = d0 - win; i < d0 + win; ++i)
             worstStep = std::max(worstStep, std::abs(warped.getSample(0, i) - warped.getSample(0, i - 1)));
+        for (int i = d0 - preWin + 2; i < d0; ++i)
+            worstPreD2 = std::max(worstPreD2, std::abs(warped.getSample(0, i) - 2.0f * warped.getSample(0, i - 1) + warped.getSample(0, i - 2)));
+        for (int i = s0 - preWin + 2; i < s0; ++i)
+            srcPreD2 = std::max(srcPreD2, std::abs(guitar.getSample(0, i) - 2.0f * guitar.getSample(0, i - 1) + guitar.getSample(0, i - 2)));
         worstSeamErr = std::max(worstSeamErr, std::abs(warped.getSample(0, d0 - 1) - guitar.getSample(0, s0 - 1)));
     }
 
@@ -434,6 +441,7 @@ bool testClickFreeSeams() {
     std::cout << "peak src/out = " << srcPeak << "/" << outPeak << ", ";
     if (outPeak > srcPeak * 1.001f + 1e-4f) { std::cerr << "  FAIL: output louder than source (clipping risk)!\n"; return false; }
     std::cout << "worst step near seams = " << worstStep << " (source max step " << srcMaxStep
+              << "), pre-45ms d2 = " << worstPreD2 << " (src " << srcPreD2
               << "), pre-onset seam error = " << worstSeamErr << "\n";
     if (worstSeamErr > 1e-4f) {
         std::cerr << "  FAIL: seam not continuous with original pre-onset audio!\n";
@@ -441,6 +449,10 @@ bool testClickFreeSeams() {
     }
     if (worstStep > srcMaxStep * 1.5f + 1e-4f) {
         std::cerr << "  FAIL: step larger than the source material = audible click!\n";
+        return false;
+    }
+    if (worstPreD2 > std::max(0.025f, srcPreD2 * 4.0f)) {
+        std::cerr << "  FAIL: pre-transient 2nd-diff tick detected in [-45ms..0ms]!\n";
         return false;
     }
     return true;
