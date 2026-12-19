@@ -493,7 +493,7 @@ TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBu
             if (fineEnv[static_cast<size_t>(j)] < floorVal)
                 floorVal = fineEnv[static_cast<size_t>(j)];
         }
-        const float riseThresh = floorVal + 0.16f * (crestVal - floorVal);
+        const float riseThresh = floorVal + 0.08f * (crestVal - floorVal);
         for (int j = crestIdx; j >= backLimit; --j) {
             if (fineEnv[static_cast<size_t>(j)] <= riseThresh) {
                 startIdx = j;
@@ -506,7 +506,7 @@ TransientDetector::AnalysisResult TransientDetector::analyze(const juce::AudioBu
             }
         }
 
-        const int64_t onsetSample = std::clamp<int64_t>(static_cast<int64_t>(startIdx) * kEnvStep, 0, numSamples - 1);
+        const int64_t onsetSample = std::clamp<int64_t>(static_cast<int64_t>(startIdx) * kEnvStep - kEnvStep, 0, numSamples - 1);
 
         int attackEndFrame = pk.frame + 1;
         const float peakNinos = ninosRaw[static_cast<size_t>(pk.frame)];

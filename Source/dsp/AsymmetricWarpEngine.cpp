@@ -290,8 +290,9 @@ juce::AudioBuffer<float> AsymmetricWarpEngine::trimRegionWithPhaseAlign(
             const float t = (actualXfade > 1)
                                 ? static_cast<float>(i) / static_cast<float>(actualXfade - 1)
                                 : 1.0f;
-            const float gainA = std::cos(t * kHalfPi);
-            const float gainB = std::sin(t * kHalfPi);
+            const float sg = std::sin(t * kHalfPi);
+            const float gainB = sg * sg;
+            const float gainA = 1.0f - gainB;
             const float sA = readSourceSafe(input, c, spliceA + i);
             const float sB = readSourceSafe(input, c, finalSpliceB + i);
             dst[spliceA + i] = gainA * sA + gainB * sB;
@@ -393,7 +394,7 @@ juce::AudioBuffer<float> AsymmetricWarpEngine::renderSingleSegment(
     segmentOut.clear();
 
     const int64_t joinFade = std::min<int64_t>({
-        static_cast<int64_t>(std::llround(0.004 * sampleRate)),
+        static_cast<int64_t>(std::llround(0.006 * sampleRate)),
         attackLen / 2,
         sustainDstLen / 2
     });
@@ -413,8 +414,9 @@ juce::AudioBuffer<float> AsymmetricWarpEngine::renderSingleSegment(
         for (int64_t i = 0; i < joinFade; ++i) {
             const float t = static_cast<float>(i + 1) / static_cast<float>(joinFade + 1);
             const float rawCont = readSourceSafe(sourceAudio, c, srcBegin + attackLen + i);
-            const float wRaw = std::cos(t * kHalfPi);
-            const float wSus = std::sin(t * kHalfPi);
+            const float sj = std::sin(t * kHalfPi);
+            const float wSus = sj * sj;
+            const float wRaw = 1.0f - wSus;
             dst[attackLen + i] = wRaw * rawCont + wSus * dst[attackLen + i];
         }
     }
@@ -490,8 +492,10 @@ juce::AudioBuffer<float> AsymmetricWarpEngine::render(const juce::AudioBuffer<fl
     const int compressQ = static_cast<int>(std::llround(settings.maxNaturalCompressRatio * 1000.0f));
     const int xfadeQ    = static_cast<int>(std::llround(settings.crossfadeMs * 100.0f));
 
-    // Short 2 ms boundary micro-blend between consecutive segments eliminates any sample jump
-    const int boundaryFade = std::max(8, static_cast<int>(std::llround(0.002 * sampleRate)));
+    // Seam smoothing: each note start gets a short crossfade INTO the true pre-onset source audio,
+    // so the protected attack itself stays bit-exact but never meets a hard discontinuity.
+    struct Boundary { int64_t dstBegin; int64_t srcBegin; int64_t prevDstLen; int64_t prevSrcLen; };
+    std::vector<Boundary> boundaries;
 
     for (size_t i = 0; i + 1 < clean.size(); ++i) {
         const auto& m0 = clean[i];
@@ -522,23 +526,32 @@ juce::AudioBuffer<float> AsymmetricWarpEngine::render(const juce::AudioBuffer<fl
 
         const auto& segBuf = it->second;
         const int copyLen = static_cast<int>(std::min<int64_t>(dstLen, totalDstSamples - dstBegin));
-        for (int c = 0; c < numCh; ++c) {
+        for (int c = 0; c < numCh; ++c)
             output.copyFrom(c, static_cast<int>(dstBegin), segBuf, c, 0, copyLen);
 
-            // Tiny 2 ms de-click smoothing applied to the TAIL of the previous segment
-            // so the incoming note's protected attack at `dstBegin` remains 100% bit-exact!
-            if (i > 0 && dstBegin >= boundaryFade && copyLen > 0) {
-                const float prevSample = output.getSample(c, static_cast<int>(dstBegin) - 1);
-                const float firstSample = output.getSample(c, static_cast<int>(dstBegin));
-                const float stepDelta = firstSample - prevSample;
-                if (std::abs(stepDelta) > 0.005f) {
-                    const int smoothN = static_cast<int>(std::min<int64_t>(boundaryFade, dstBegin));
-                    float* tail = output.getWritePointer(c) + (dstBegin - smoothN);
-                    for (int k = 0; k < smoothN; ++k) {
-                        const float ramp = static_cast<float>(k + 1) / static_cast<float>(smoothN + 1);
-                        tail[k] += stepDelta * ramp * ramp;
-                    }
-                }
+        if (i > 0 && !m0.isAnchor && copyLen > 0)
+            boundaries.push_back({ dstBegin, srcBegin,
+                                   clean[i].targetSample - clean[i - 1].targetSample,
+                                   clean[i].sourceSample - clean[i - 1].sourceSample });
+    }
+
+    // Blend the last few ms before every note start from the warped previous tail into the
+    // original pre-onset audio (smooth sin^2 amplitude-complementary fade, ends at weight 1.0).
+    const int64_t prerollMax = std::max<int64_t>(16, static_cast<int64_t>(std::llround(0.006 * sampleRate)));
+    for (const auto& bd : boundaries) {
+        const int64_t n = std::min<int64_t>({ prerollMax, bd.dstBegin, bd.srcBegin,
+                                              bd.prevDstLen / 2, bd.prevSrcLen / 2 });
+        if (n < 8)
+            continue;
+        for (int c = 0; c < numCh; ++c) {
+            float* o = output.getWritePointer(c);
+            for (int64_t k = 0; k < n; ++k) {
+                const float t = static_cast<float>(k + 1) / static_cast<float>(n);
+                const float sn = std::sin(t * kHalfPi);
+                const float w = sn * sn;
+                const int64_t idx = bd.dstBegin - n + k;
+                const float srcS = readSourceSafe(sourceAudio, c, bd.srcBegin - n + k);
+                o[idx] = (1.0f - w) * o[idx] + w * srcS;
             }
         }
     }

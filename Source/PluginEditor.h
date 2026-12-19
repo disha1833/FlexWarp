@@ -109,6 +109,8 @@ private:
     juce::Slider sensSlider;
     juce::Label shortenLbl        { {}, "Shorten" };
     juce::Slider shortenSlider;
+    juce::Label humanLbl          { {}, "Hum 0%" };
+    juce::Slider humanSlider;
     juce::TextButton detectTempoBtn { "Detect BPM" };
     juce::TextButton detectedBpmBtn { "Est: --" };
     juce::TextButton snapBtn      { "Snap" };
@@ -123,8 +125,6 @@ private:
     juce::TextButton tapBpmBtn       { "Tap" };
     juce::TextButton halfBpmBtn      { "/2" };
     juce::TextButton doubleBpmBtn    { "x2" };
-    juce::Label strengthLbl          { {}, "Str" };
-    juce::Slider strengthSlider;
     juce::Label swingLbl             { {}, "Swg" };
     juce::Slider swingSlider;
     juce::Label clickVolLbl          { {}, "Click" };
@@ -147,7 +147,7 @@ private:
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> timeSigAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> gridAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> detectTempoAtt;
-    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> strengthAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> humanAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> swingAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> clickAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> clickVolAtt;

@@ -154,6 +154,7 @@ private:
     void run() override; // Low-priority background analysis & segment rendering worker
     void parameterChanged(const juce::String& parameterID, float newValue) override;
     void sendHostWakePulse();
+    void reapplyGridToAutoMarkers();
     void updateKeepAliveTimerState();
     void keepAliveTickOnMessageThread();
 

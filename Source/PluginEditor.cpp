@@ -18,8 +18,8 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     setLookAndFeel(&lookAndFeel);
     setWantsKeyboardFocus(true);
     setResizable(true, true);
-    setResizeLimits(950, 500, 2200, 1400);
-    setSize(1100, 620);
+    setResizeLimits(1010, 500, 2200, 1400);
+    setSize(1130, 620);
 
     timeline.onRequestLoadTarget    = [this] { openTargetFilePicker(); };
     timeline.onRequestLoadReference = [this] { openReferenceFilePicker(); };
@@ -132,6 +132,14 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     setupSlider(shortenSlider, Theme::accentOrange, "Shorten feel: Left = Elastic, Center = Hybrid, Right = Phase-Aligned Trim");
     shortenAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, "shortenBlend", shortenSlider);
 
+    setupSlider(humanSlider, Theme::accentViolet, "Humanize: 0% = every transient snapped fully to the grid, 100% = original loose feel (controls how strongly quantize pulls)");
+    humanAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, "humanize", humanSlider);
+    humanSlider.onValueChange = [this] {
+        updateSensitivityLabel();
+        timeline.invalidateCache();
+        timeline.repaint();
+    };
+
     detectTempoBtn.setClickingTogglesState(true);
     detectTempoBtn.setColour(juce::TextButton::buttonOnColourId, Theme::accentViolet);
     detectTempoBtn.setTooltip("Advisory tempo detector ON/OFF: estimates loaded track BPM for reference ONLY (never auto-applies to grid)");
@@ -194,9 +202,6 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     halfBpmBtn.onClick   = [this] { processor.setManualBpm(processor.getEffectiveBpm() * 0.5); updateBpmDisplay(); timeline.repaint(); };
     doubleBpmBtn.onClick = [this] { processor.setManualBpm(processor.getEffectiveBpm() * 2.0); updateBpmDisplay(); timeline.repaint(); };
 
-    setupSlider(strengthSlider, Theme::accentGold, "Quantize Strength (0%..100%)");
-    strengthAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, "quantizeStrength", strengthSlider);
-
     setupSlider(swingSlider, Theme::accentGold, "Off-beat Swing");
     swingAtt = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, "swing", swingSlider);
 
@@ -229,7 +234,7 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
         });
     };
 
-    for (auto* lbl : { &sensLbl, &shortenLbl, &strengthLbl, &swingLbl, &clickVolLbl, &refVolLbl }) {
+    for (auto* lbl : { &sensLbl, &shortenLbl, &humanLbl, &swingLbl, &clickVolLbl, &refVolLbl }) {
         lbl->setFont(juce::FontOptions(11.5f));
         lbl->setColour(juce::Label::textColourId, Theme::textMuted);
         lbl->setJustificationType(juce::Justification::centredRight);
@@ -244,7 +249,7 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
     for (juce::Component* c : std::initializer_list<juce::Component*> {
              &playBtn, &stopBtn, &bpmEditor, &syncBpmBtn, &timeSigBox, &gridBox, &quantizeBtn, &clickBtn,
              &loadRefBtn, &refModeBtn, &refMuteBtn, &clearRefBtn, &undoBtn, &redoBtn, &dragToDawBtn, &moreBtn,
-             &modeBox, &sensLbl, &sensSlider, &shortenLbl, &shortenSlider,
+             &modeBox, &sensLbl, &sensSlider, &shortenLbl, &shortenSlider, &humanLbl, &humanSlider,
              &detectTempoBtn, &detectedBpmBtn, &snapBtn, &bypassBtn,
              &timeline, &statusLabel, &cpuLabel }) {
         addAndMakeVisible(c);
@@ -252,7 +257,7 @@ FlexWarpEditor::FlexWarpEditor(FlexWarpProcessor& p)
 
     for (juce::Component* c : std::initializer_list<juce::Component*> {
              &loadTargetBtn, &pasteEdisonBtn, &recBtn, &syncPlayBtn, &loopBtn, &tapBpmBtn, &halfBpmBtn, &doubleBpmBtn,
-             &strengthLbl, &strengthSlider, &swingLbl, &swingSlider,
+             &swingLbl, &swingSlider,
              &clickVolLbl, &clickVolSlider, &refVolLbl, &refVolSlider,
              &atkProtectBtn, &clearMarkersBtn, &exportBtn }) {
         addChildComponent(c);
@@ -362,7 +367,7 @@ void FlexWarpEditor::pasteAudioFromClipboard(bool intoReference) {
 void FlexWarpEditor::updateDrawerVisibility() {
     for (juce::Component* c : std::initializer_list<juce::Component*> {
              &loadTargetBtn, &pasteEdisonBtn, &recBtn, &syncPlayBtn, &loopBtn, &tapBpmBtn, &halfBpmBtn, &doubleBpmBtn,
-             &strengthLbl, &strengthSlider, &swingLbl, &swingSlider,
+             &swingLbl, &swingSlider,
              &clickVolLbl, &clickVolSlider, &refVolLbl, &refVolSlider,
              &atkProtectBtn, &clearMarkersBtn, &exportBtn }) {
         c->setVisible(showMoreDrawer);
@@ -435,9 +440,11 @@ void FlexWarpEditor::resized() {
     // --- Row 2: Minimal Flex Strip ---
     modeBox.setBounds(row2.removeFromLeft(116));       row2.removeFromLeft(12);
     sensLbl.setBounds(row2.removeFromLeft(66));        row2.removeFromLeft(4);
-    sensSlider.setBounds(row2.removeFromLeft(124));    row2.removeFromLeft(14);
+    sensSlider.setBounds(row2.removeFromLeft(100));    row2.removeFromLeft(14);
     shortenLbl.setBounds(row2.removeFromLeft(50));     row2.removeFromLeft(4);
-    shortenSlider.setBounds(row2.removeFromLeft(124));
+    shortenSlider.setBounds(row2.removeFromLeft(100));  row2.removeFromLeft(14);
+    humanLbl.setBounds(row2.removeFromLeft(70));        row2.removeFromLeft(4);
+    humanSlider.setBounds(row2.removeFromLeft(90));
 
     bypassBtn.setBounds(row2.removeFromRight(68));     row2.removeFromRight(6);
     snapBtn.setBounds(row2.removeFromRight(48));       row2.removeFromRight(12);
@@ -456,8 +463,6 @@ void FlexWarpEditor::resized() {
         halfBpmBtn.setBounds(drawer.removeFromLeft(24));     drawer.removeFromLeft(2);
         doubleBpmBtn.setBounds(drawer.removeFromLeft(24));   drawer.removeFromLeft(8);
 
-        strengthLbl.setBounds(drawer.removeFromLeft(22));
-        strengthSlider.setBounds(drawer.removeFromLeft(48)); drawer.removeFromLeft(4);
         swingLbl.setBounds(drawer.removeFromLeft(26));
         swingSlider.setBounds(drawer.removeFromLeft(46));    drawer.removeFromLeft(6);
 
@@ -512,6 +517,9 @@ void FlexWarpEditor::updateSensitivityLabel() {
     const juce::String txt = "Sens " + juce::String(pct) + "%";
     if (sensLbl.getText() != txt)
         sensLbl.setText(txt, juce::dontSendNotification);
+    const juce::String hTxt = "Hum " + juce::String(static_cast<int>(std::lround(humanSlider.getValue() * 100.0))) + "%";
+    if (humanLbl.getText() != hTxt)
+        humanLbl.setText(hTxt, juce::dontSendNotification);
 }
 
 void FlexWarpEditor::updateDetectedTempoBadge() {

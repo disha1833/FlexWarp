@@ -390,6 +390,57 @@ bool testTimeSignatureClicks() {
     return true;
 }
 
+bool testClickFreeSeams() {
+    std::cout << "[Test 7] Click-free note seams after quantize... ";
+
+    const std::vector<double> trueOnsets { 0.25, 0.78, 1.20, 1.82, 2.25 };
+    const std::vector<double> freqs      { 110.0, 164.81, 220.0, 277.18, 329.63 };
+    const std::vector<float>  gains      { 0.85f, 0.75f, 0.80f, 0.70f, 0.75f };
+    auto guitar = synthesizeFingerstyleGuitar(trueOnsets, freqs, gains, 3.2);
+
+    std::vector<WarpMarker> markers;
+    const std::vector<double> targetTimes { 0.25, 0.75, 1.25, 1.75, 2.25 };
+    for (size_t i = 0; i < trueOnsets.size(); ++i) {
+        WarpMarker m;
+        m.id = static_cast<int64_t>(i + 1);
+        m.sourceSample = static_cast<int64_t>(std::llround(trueOnsets[i] * kSr));
+        m.targetSample = static_cast<int64_t>(std::llround(targetTimes[i] * kSr));
+        m.attackSamples = static_cast<int64_t>(std::llround(0.022 * kSr));
+        markers.push_back(m);
+    }
+
+    WarpSettings settings;
+    AsymmetricWarpEngine engine;
+    auto warped = engine.render(guitar, kSr, markers, settings, 7, nullptr);
+
+    float srcMaxStep = 0.0f;
+    for (int i = 1; i < guitar.getNumSamples(); ++i)
+        srcMaxStep = std::max(srcMaxStep, std::abs(guitar.getSample(0, i) - guitar.getSample(0, i - 1)));
+
+    const int win = static_cast<int>(0.008 * kSr);
+    float worstStep = 0.0f;
+    float worstSeamErr = 0.0f;
+    for (size_t m = 1; m < markers.size(); ++m) {
+        const int d0 = static_cast<int>(markers[m].targetSample);
+        const int s0 = static_cast<int>(markers[m].sourceSample);
+        for (int i = d0 - win; i < d0 + win; ++i)
+            worstStep = std::max(worstStep, std::abs(warped.getSample(0, i) - warped.getSample(0, i - 1)));
+        worstSeamErr = std::max(worstSeamErr, std::abs(warped.getSample(0, d0 - 1) - guitar.getSample(0, s0 - 1)));
+    }
+
+    std::cout << "worst step near seams = " << worstStep << " (source max step " << srcMaxStep
+              << "), pre-onset seam error = " << worstSeamErr << "\n";
+    if (worstSeamErr > 1e-4f) {
+        std::cerr << "  FAIL: seam not continuous with original pre-onset audio!\n";
+        return false;
+    }
+    if (worstStep > srcMaxStep * 1.5f + 1e-4f) {
+        std::cerr << "  FAIL: step larger than the source material = audible click!\n";
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -401,6 +452,7 @@ int main() {
     ok &= testQuantizeGridMath();
     ok &= testTempoDetectionAndSensitivityRange();
     ok &= testTimeSignatureClicks();
+    ok &= testClickFreeSeams();
 
     if (ok) {
         std::cout << "=== ALL TESTS PASSED ===\n";

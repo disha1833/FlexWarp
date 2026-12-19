@@ -34,6 +34,7 @@ FlexWarpProcessor::FlexWarpProcessor()
     apvts.addParameterListener("preserveAttack", this);
     apvts.addParameterListener("timeSignature", this);
     apvts.addParameterListener("detectTempo", this);
+    apvts.addParameterListener("humanize", this);
 
     // Run offline analysis & segment warping at low priority so FL Studio's audio thread is never starved
     startThread(juce::Thread::Priority::low);
@@ -48,6 +49,7 @@ FlexWarpProcessor::~FlexWarpProcessor() {
     apvts.removeParameterListener("preserveAttack", this);
     apvts.removeParameterListener("timeSignature", this);
     apvts.removeParameterListener("detectTempo", this);
+    apvts.removeParameterListener("humanize", this);
     signalThreadShouldExit();
     notify();
     stopThread(4000);
@@ -75,8 +77,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout FlexWarpProcessor::createPar
         juce::ParameterID("detectTempo", 1), "Detect BPM", true));
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
-        juce::ParameterID("quantizeStrength", 1), "Strength",
-        juce::NormalisableRange<float>(0.0f, 1.0f, 0.01f), 1.0f));
+        juce::ParameterID("humanize", 1), "Humanize",
+        juce::NormalisableRange<float>(0.0f, 1.0f, 0.01f), 0.0f));
 
     params.push_back(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID("swing", 1), "Swing",
@@ -739,7 +741,7 @@ QuantizeSettings FlexWarpProcessor::getQuantizeSettings() const {
     q.syncToHost = apvts.getRawParameterValue("syncToHost")->load() > 0.5f;
     q.timeSig = static_cast<TimeSignature>(static_cast<int>(apvts.getRawParameterValue("timeSignature")->load()));
     q.grid = static_cast<GridDivision>(static_cast<int>(apvts.getRawParameterValue("gridDivision")->load()));
-    q.strength = apvts.getRawParameterValue("quantizeStrength")->load();
+    q.strength = 1.0f - apvts.getRawParameterValue("humanize")->load();
     q.swing = apvts.getRawParameterValue("swing")->load();
     q.beatOneOffsetSample = beatOneOffsetSample.load(std::memory_order_relaxed);
     return q;
@@ -1101,6 +1103,8 @@ void FlexWarpProcessor::parameterChanged(const juce::String& parameterID, float 
             updateAtomicCountsLocked();
         }
         uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
+    } else if (parameterID == "humanize") {
+        reapplyGridToAutoMarkers();
     } else if (parameterID == "timeSignature") {
         uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
     } else if (parameterID == "detectTempo") {
@@ -1113,6 +1117,34 @@ void FlexWarpProcessor::parameterChanged(const juce::String& parameterID, float 
             uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
         }
     }
+}
+
+void FlexWarpProcessor::reapplyGridToAutoMarkers() {
+    const auto q = getQuantizeSettings();
+    const double sr = currentSampleRate.load(std::memory_order_relaxed);
+    const int64_t minGap = std::max<int64_t>(64, static_cast<int64_t>(std::llround(0.025 * sr)));
+    {
+        std::lock_guard<std::mutex> lg(stateMutex);
+        bool any = false;
+        for (const auto& m : warpMarkers)
+            any = any || !m.isManual;
+        if (!any)
+            return;
+        std::sort(warpMarkers.begin(), warpMarkers.end(),
+                  [](const WarpMarker& a, const WarpMarker& b) { return a.sourceSample < b.sourceSample; });
+        int64_t prevDst = -minGap;
+        for (auto& m : warpMarkers) {
+            if (!m.isManual) {
+                int64_t snapped = quantizeSampleToGrid(m.sourceSample, sr, q);
+                if (snapped < prevDst + minGap)
+                    snapped = prevDst + minGap;
+                m.targetSample = snapped;
+            }
+            prevDst = m.targetSample;
+        }
+    }
+    scheduleAnalyzeAndRender(false, 45.0);
+    uiChangeCounter.fetch_add(1, std::memory_order_relaxed);
 }
 
 void FlexWarpProcessor::scheduleAnalyzeAndRender(bool needsReanalysis, double delayMs) {
